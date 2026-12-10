@@ -36,8 +36,8 @@ export const WOOP_NAV_GROUPS: NavGroup[] = [
   {
     title: "Sales & Production",
     items: [
-      { label: "Orders & Production", href: "/dashboard/orders-production", icon: Printer, badge: "Live" },
-      { label: "Customer Database", href: "/dashboard/customer-database", icon: Users },
+      { label: "Order Monitoring", href: "/dashboard/orders-production", icon: Printer, badge: "Live" },
+      { label: "Customer List Database", href: "/dashboard/customer-database", icon: Users },
       { label: "Catalog & Services", href: "/dashboard/catalog-services", icon: BookOpen },
     ],
   },
@@ -48,7 +48,7 @@ export const WOOP_NAV_GROUPS: NavGroup[] = [
       { label: "Stock Movements", href: "/dashboard/stock-movements", icon: ArrowLeftRight },
       { label: "Expenses", href: "/dashboard/expenses", icon: Receipt },
       { label: "Supplier Contacts", href: "/dashboard/supplier-contacts", icon: Truck },
-      { label: "Sales & Reports", href: "/dashboard/sales-reports", icon: BarChart3 },
+      { label: "Sales Reports", href: "/dashboard/sales-reports", icon: BarChart3 },
     ],
   },
   {

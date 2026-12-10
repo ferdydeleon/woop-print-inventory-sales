@@ -3,6 +3,11 @@ import { NextRequest, NextResponse } from "next/server";
 import type { RowDataPacket } from "mysql2/promise";
 import { db } from "@/lib/db";
 import { getSessionUser, logAuditTrail } from "@/lib/audit";
+import {
+  hydratePlayerLayoutFromCustomJerseyEntries,
+  normalizeCustomJerseyEntries,
+} from "@/lib/custom-jersey";
+import { normalizePlayerLayout } from "@/lib/player-layout";
 
 interface OrderRow extends RowDataPacket {
   id: string;
@@ -34,8 +39,6 @@ interface OrderItemRow extends RowDataPacket {
   details: string | null;
   specs_json: string | null;
   size_breakdown_json: string | null;
-  player_list_json: string | null;
-  artwork_files_json: string | null;
   qty: string | number;
   rate: string | number;
   line_total: string | number;
@@ -47,6 +50,24 @@ interface ProductOptionRow extends RowDataPacket {
   code: string;
   base_rate: string | number;
   department: string | null;
+}
+
+interface NormalizedOrderItem {
+  id: string;
+  productId: string | null;
+  designBatch: string;
+  productName: string;
+  serviceType: string | null;
+  details: string | null;
+  specsJson: string;
+  sizeBreakdownJson: string;
+  playerListJson: string;
+  artworkFilesJson: string | null;
+  artworkImage: string;
+  qty: number;
+  rate: number;
+  lineTotal: number;
+  sortOrder: number;
 }
 
 function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
@@ -72,17 +93,6 @@ function formatSizesDisplay(sizeBreakdownRaw: string | null | undefined): string
     .join(", ");
 }
 
-function extractImageUrl(artworkFilesRaw: string | null | undefined): string {
-  const parsed = parseJsonSafe<Record<string, unknown>>(artworkFilesRaw, {});
-  if (parsed && typeof parsed.imageDataUrl === "string" && parsed.imageDataUrl.trim()) {
-    return parsed.imageDataUrl.trim();
-  }
-  if (parsed && typeof parsed.imageUrl === "string" && parsed.imageUrl.trim()) {
-    return parsed.imageUrl.trim();
-  }
-  return "";
-}
-
 export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
@@ -105,8 +115,7 @@ export async function GET(req: NextRequest) {
 
     const [itemRows] = await db.query<OrderItemRow[]>(
       `SELECT id, order_id, product_id, design_batch, product_name, service_type, details,
-              specs_json, size_breakdown_json, player_list_json, artwork_files_json,
-              qty, rate, line_total
+              specs_json, size_breakdown_json, qty, rate, line_total
        FROM order_items
        ORDER BY sort_order ASC`
     );
@@ -175,7 +184,6 @@ export async function GET(req: NextRequest) {
       orderStatus: ord.order_status,
       items: (itemsByOrder.get(ord.id) ?? []).map((i) => {
         const specs = parseJsonSafe<Record<string, unknown>>(i.specs_json, {});
-        const player = parseJsonSafe<Record<string, unknown>>(i.player_list_json, {});
         return {
           id: String(i.id),
           productId: i.product_id ? String(i.product_id) : null,
@@ -187,9 +195,6 @@ export async function GET(req: NextRequest) {
           jerseyType: typeof specs.jerseyType === "string" ? specs.jerseyType : "",
           customization:
             typeof specs.customization === "string" ? specs.customization : "",
-          playerList:
-            typeof player.summary === "string" ? player.summary : "",
-          artworkImage: extractImageUrl(i.artwork_files_json),
           qty: Number(i.qty),
           rate: Number(i.rate),
           lineTotal: Number(i.line_total),
@@ -274,62 +279,111 @@ export async function POST(req: NextRequest) {
       String(body?.deliveryStatus ?? "For Pickup").trim() || "For Pickup";
 
     const rawItems = Array.isArray(body?.items) ? body.items : [];
-    const normalizedItems = rawItems.map((it: Record<string, unknown>, idx: number) => {
-      const qty = Math.max(0.001, Number(it?.qty) || 1);
-      const rate = Math.max(0, Number(it?.rate) || 0);
-      const lineTotal = Number((qty * rate).toFixed(2));
-      const sizesStr = typeof it?.sizes === "string" ? it.sizes.trim() : "";
+    const hasInvalidCustomJerseyEntries = rawItems.some((rawItem: unknown) => {
+      if (
+        typeof rawItem !== "object" ||
+        rawItem === null ||
+        Array.isArray(rawItem)
+      ) {
+        return false;
+      }
+      const item = rawItem as Record<string, unknown>;
+      if (item.customJersey !== true) return false;
+      const entries = normalizeCustomJerseyEntries(item.customJerseyEntries);
+      return (
+        entries.length === 0 ||
+        entries.some(
+          (entry) =>
+            !entry.jerseyName.trim() ||
+            !entry.jerseyNumber.trim() ||
+            !entry.size.trim()
+        )
+      );
+    });
+    if (hasInvalidCustomJerseyEntries) {
+      return NextResponse.json(
+        {
+          error:
+            "Kumpletuhin ang Jersey Name, Jersey Number, at Size sa bawat Custom Jersey entry.",
+        },
+        { status: 400 }
+      );
+    }
 
-      const sizeBreakdownObj: Record<string, unknown> = {
-        summary: sizesStr,
-      };
-      if (sizesStr) {
-        for (const part of sizesStr.split(",")) {
-          const [rawKey, rawVal] = part.split(":");
-          const key = (rawKey ?? "").trim().toUpperCase();
-          const num = Number((rawVal ?? "").trim());
-          if (key && Number.isFinite(num) && num > 0) {
-            sizeBreakdownObj[key] = num;
+    const normalizedItems: NormalizedOrderItem[] = rawItems.map(
+      (it: Record<string, unknown>, idx: number): NormalizedOrderItem => {
+        const qty = Math.max(0.001, Number(it?.qty) || 1);
+        const rate = Math.max(0, Number(it?.rate) || 0);
+        const lineTotal = Number((qty * rate).toFixed(2));
+        const sizesStr = typeof it?.sizes === "string" ? it.sizes.trim() : "";
+
+        const sizeBreakdownObj: Record<string, unknown> = {
+          summary: sizesStr,
+        };
+        if (sizesStr) {
+          for (const part of sizesStr.split(",")) {
+            const [rawKey, rawVal] = part.split(":");
+            const key = (rawKey ?? "").trim().toUpperCase();
+            const num = Number((rawVal ?? "").trim());
+            if (key && Number.isFinite(num) && num > 0) {
+              sizeBreakdownObj[key] = num;
+            }
           }
         }
+
+        const specsObj = {
+          jerseyType: typeof it?.jerseyType === "string" ? it.jerseyType : "",
+          customization:
+            typeof it?.customization === "string" ? it.customization : "",
+        };
+
+        const customJerseyEnabled = it?.customJersey === true;
+        const customJerseyEntries = customJerseyEnabled
+          ? normalizeCustomJerseyEntries(it?.customJerseyEntries)
+          : [];
+        const playerListObj = {
+          summary: typeof it?.playerList === "string" ? it.playerList : "",
+          customJersey: customJerseyEnabled,
+          customJerseyEntries,
+          ...(customJerseyEnabled
+            ? {
+                masterlist: hydratePlayerLayoutFromCustomJerseyEntries(
+                  null,
+                  customJerseyEntries
+                ),
+              }
+            : {}),
+        };
+
+        const artworkImageStr =
+          typeof it?.artworkImage === "string" ? it.artworkImage.trim() : "";
+        const artworkFilesObj = artworkImageStr
+          ? { imageDataUrl: artworkImageStr }
+          : null;
+
+        return {
+          id: `itm-${crypto.randomUUID().slice(0, 10)}`,
+          productId: it?.productId ? String(it.productId) : null,
+          designBatch:
+            String(it?.designBatch ?? "").trim() ||
+            `Design ${String.fromCharCode(65 + (idx % 26))}`,
+          productName: String(it?.productName ?? "").trim() || "Custom Item",
+          serviceType: String(it?.serviceType ?? "").trim() || null,
+          details: String(it?.details ?? "").trim() || null,
+          specsJson: JSON.stringify(specsObj),
+          sizeBreakdownJson: JSON.stringify(sizeBreakdownObj),
+          playerListJson: JSON.stringify(playerListObj),
+          artworkFilesJson: artworkFilesObj
+            ? JSON.stringify(artworkFilesObj)
+            : null,
+          artworkImage: artworkImageStr,
+          qty,
+          rate,
+          lineTotal,
+          sortOrder: idx,
+        };
       }
-
-      const specsObj = {
-        jerseyType: typeof it?.jerseyType === "string" ? it.jerseyType : "",
-        customization:
-          typeof it?.customization === "string" ? it.customization : "",
-      };
-
-      const playerListObj = {
-        summary: typeof it?.playerList === "string" ? it.playerList : "",
-      };
-
-      const artworkImageStr =
-        typeof it?.artworkImage === "string" ? it.artworkImage.trim() : "";
-      const artworkFilesObj = artworkImageStr
-        ? { imageDataUrl: artworkImageStr }
-        : null;
-
-      return {
-        id: `itm-${crypto.randomUUID().slice(0, 10)}`,
-        productId: it?.productId ? String(it.productId) : null,
-        designBatch:
-          String(it?.designBatch ?? "").trim() ||
-          `Design ${String.fromCharCode(65 + (idx % 26))}`,
-        productName: String(it?.productName ?? "").trim() || "Custom Item",
-        serviceType: String(it?.serviceType ?? "").trim() || null,
-        details: String(it?.details ?? "").trim() || null,
-        specsJson: JSON.stringify(specsObj),
-        sizeBreakdownJson: JSON.stringify(sizeBreakdownObj),
-        playerListJson: JSON.stringify(playerListObj),
-        artworkFilesJson: artworkFilesObj ? JSON.stringify(artworkFilesObj) : null,
-        artworkImage: artworkImageStr,
-        qty,
-        rate,
-        lineTotal,
-        sortOrder: idx,
-      };
-    });
+    );
 
     const subtotal = Number(
       normalizedItems
@@ -537,6 +591,24 @@ export async function POST(req: NextRequest) {
           parseJsonSafe<{ customization?: string }>(i.specsJson, {}).customization || "",
         playerList:
           parseJsonSafe<{ summary?: string }>(i.playerListJson, {}).summary || "",
+        customJersey:
+          parseJsonSafe<{ customJersey?: boolean }>(
+            i.playerListJson,
+            {}
+          ).customJersey === true,
+        customJerseyEntries: normalizeCustomJerseyEntries(
+          parseJsonSafe<{ customJerseyEntries?: unknown }>(
+            i.playerListJson,
+            {}
+          ).customJerseyEntries
+        ),
+        playerLayout:
+          normalizePlayerLayout(
+            parseJsonSafe<{ masterlist?: unknown }>(
+              i.playerListJson,
+              {}
+            ).masterlist
+          ) || undefined,
         artworkImage: i.artworkImage || "",
         qty: i.qty,
         rate: i.rate,

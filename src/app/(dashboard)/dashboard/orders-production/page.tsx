@@ -29,9 +29,87 @@ import {
   AlertCircle,
   ImagePlus,
 } from "lucide-react";
+import {
+  createEmptyPlayerLayout,
+  normalizePlayerLayout,
+  PLAYER_LAYOUT_ROW_COUNT,
+  type PlayerLayoutData,
+  type PlayerLayoutRow,
+  type PlayerLayoutVerificationKey,
+} from "@/lib/player-layout";
+import {
+  normalizeCustomJerseyEntries,
+  type CustomJerseyEntry,
+} from "@/lib/custom-jersey";
 
 type OrderKind = "combined" | "per_piece" | "prints";
 type OrderStatus = "Active" | "Cancelled" | "Archived";
+
+const MAX_ARTWORK_IMAGE_BYTES = 500 * 1024;
+const MAX_ARTWORK_SOURCE_BYTES = 12 * 1024 * 1024;
+const PLAYER_SIZE_OPTIONS = [
+  "KIDS",
+  "XS",
+  "SMALL",
+  "MEDIUM",
+  "LARGE",
+  "XL",
+  "2XL",
+  "3XL",
+  "4XL",
+  "5XL",
+] as const;
+
+const PLAYER_LAYOUT_VERIFICATION_LABELS: {
+  key: PlayerLayoutVerificationKey;
+  label: string;
+}[] = [
+  { key: "namesChecked", label: "Names checked against customer list" },
+  { key: "jerseyNumbersChecked", label: "Jersey numbers checked" },
+  { key: "jerseySizesChecked", label: "Jersey sizes checked" },
+  { key: "shortSizesChecked", label: "Short sizes checked" },
+  { key: "playerCountMatches", label: "Total player count matches order" },
+  { key: "allPlayersIncluded", label: "All players included in layout" },
+  {
+    key: "frontBackSleevesShortsChecked",
+    label: "Front, back, sleeves and shorts checked",
+  },
+  { key: "finalLayoutApproved", label: "Final layout approved for printing" },
+];
+
+function getPlayerLayoutSummary(layout: PlayerLayoutData) {
+  const activePlayers = layout.players.filter((player) =>
+    player.playerName.trim()
+  );
+  const knownSizes = new Set<string>(PLAYER_SIZE_OPTIONS);
+  const customSizes = Array.from(
+    new Set(
+      layout.players.flatMap((player) =>
+        [player.jerseySize, player.shortSize]
+          .map((size) => size.trim().toUpperCase())
+          .filter((size) => size && !knownSizes.has(size))
+      )
+    )
+  );
+  const sizes = [
+    ...PLAYER_SIZE_OPTIONS,
+    ...customSizes,
+  ];
+
+  return {
+    totalPlayers: activePlayers.length,
+    layoutDone: activePlayers.filter((player) => player.layoutDone).length,
+    sizes: sizes.map((size) => ({
+      size,
+      jerseyQty: activePlayers.filter(
+        (player) => player.jerseySize.trim().toUpperCase() === size
+      ).length,
+      shortQty: activePlayers.filter(
+        (player) => player.shortSize.trim().toUpperCase() === size
+      ).length,
+    })),
+  };
+}
 
 const SALES_CHANNEL_OPTIONS = [
   "In-store",
@@ -111,6 +189,14 @@ interface CatalogProductOption {
   department?: string;
 }
 
+interface CustomerOption {
+  id: string;
+  clientName: string;
+  customerType: string;
+  contactInfo: string;
+  address: string;
+}
+
 interface JerseyDetailsDraft {
   enabled: boolean;
   jerseyType: string;
@@ -120,6 +206,8 @@ interface JerseyDetailsDraft {
   customName: boolean;
   customNumber: boolean;
   customLogo: boolean;
+  customJersey: boolean;
+  customJerseyEntries: CustomJerseyEntry[];
 }
 
 interface OrderLineItemDraft {
@@ -152,6 +240,9 @@ interface OrderLineItemRecord {
   materialsBom?: string;
   customerInstructions?: string;
   playerList?: string;
+  playerLayout?: PlayerLayoutData;
+  customJersey?: boolean;
+  customJerseyEntries?: CustomJerseyEntry[];
   artworkImage?: string;
 }
 
@@ -326,6 +417,68 @@ function getDesignBatchLetter(index: number): string {
   return `Design ${index + 1}`;
 }
 
+async function prepareArtworkImage(file: File): Promise<File> {
+  if (file.size <= MAX_ARTWORK_IMAGE_BYTES) return file;
+  if (file.size > MAX_ARTWORK_SOURCE_BYTES) {
+    throw new Error("Ang original image ay lagpas sa 12 MB. Pumili ng mas maliit.");
+  }
+
+  const bitmap = await createImageBitmap(file);
+  try {
+    const canvas = document.createElement("canvas");
+    let scale = Math.min(1, 1800 / Math.max(bitmap.width, bitmap.height));
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      const context = canvas.getContext("2d");
+      if (!context) {
+        throw new Error("Hindi ma-compress ang image sa browser na ito.");
+      }
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+
+      const quality = Math.max(0.42, 0.84 - attempt * 0.07);
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, "image/webp", quality)
+      );
+      if (!blob) {
+        throw new Error("Hindi ma-compress ang napiling image.");
+      }
+      if (blob.size <= MAX_ARTWORK_IMAGE_BYTES) {
+        const extension = blob.type === "image/webp" ? "webp" : "png";
+        return new File(
+          [blob],
+          `${file.name.replace(/\.[^.]+$/, "")}.${extension}`,
+          { type: blob.type, lastModified: Date.now() }
+        );
+      }
+
+      scale *= 0.82;
+    }
+
+    throw new Error(
+      "Hindi mapaliit ang image sa 500 KB. Pumili ng mas maliit na file."
+    );
+  } finally {
+    bitmap.close();
+  }
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        resolve(reader.result);
+      } else {
+        reject(new Error("Hindi mabasa ang napiling image."));
+      }
+    };
+    reader.onerror = () => reject(new Error("Hindi mabasa ang napiling image."));
+    reader.readAsDataURL(file);
+  });
+}
+
 function isJerseyProductOrService(
   productName: string,
   serviceType: string,
@@ -395,6 +548,8 @@ function createEmptyJerseyDetails(enabled = false): JerseyDetailsDraft {
     customName: false,
     customNumber: false,
     customLogo: false,
+    customJersey: false,
+    customJerseyEntries: [],
   };
 }
 
@@ -428,6 +583,19 @@ function normalizeJerseyDetails(
     customName: Boolean(raw.customName),
     customNumber: Boolean(raw.customNumber),
     customLogo: Boolean(raw.customLogo),
+    customJersey: Boolean(raw.customJersey),
+    customJerseyEntries: normalizeCustomJerseyEntries(
+      raw.customJerseyEntries
+    ),
+  };
+}
+
+function createEmptyCustomJerseyEntry(): CustomJerseyEntry {
+  return {
+    id: `custom-jersey-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    jerseyName: "",
+    jerseyNumber: "",
+    size: "",
   };
 }
 
@@ -483,6 +651,8 @@ function getOrderKindLabel(kind: OrderKind): string {
 
 export default function OrdersProductionPage() {
   const [orders, setOrders] = useState<OrderRecord[]>([]);
+  const [customers, setCustomers] = useState<CustomerOption[]>([]);
+  const [customerLoading, setCustomerLoading] = useState(false);
   const [catalogProducts, setCatalogProducts] = useState<CatalogProductOption[]>(
     []
   );
@@ -521,6 +691,9 @@ export default function OrdersProductionPage() {
   const [jobPriority, setJobPriority] = useState<string>("Normal");
   const [artworkRefUrl, setArtworkRefUrl] = useState<string>("");
   const [jobArtworkImage, setJobArtworkImage] = useState<string>("");
+  const [playerLayout, setPlayerLayout] = useState<PlayerLayoutData>(() =>
+    createEmptyPlayerLayout()
+  );
   const [jobInternalNotes, setJobInternalNotes] = useState<string>("");
 
   // QC checklist state
@@ -548,6 +721,10 @@ export default function OrdersProductionPage() {
   const [isRush, setIsRush] = useState(false);
 
   // Section B — Customer
+  const [customerMode, setCustomerMode] = useState<"existing" | "new">(
+    "existing"
+  );
+  const [selectedCustomerId, setSelectedCustomerId] = useState("");
   const [customerName, setCustomerName] = useState("");
   const [customerType, setCustomerType] = useState("Individual");
   const [contactInfo, setContactInfo] = useState("");
@@ -649,6 +826,40 @@ export default function OrdersProductionPage() {
     fetchOrders();
   }, [fetchOrders]);
 
+  useEffect(() => {
+    let active = true;
+    const loadCustomers = async () => {
+      setCustomerLoading(true);
+      try {
+        const res = await fetch("/api/customers", { cache: "no-store" });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || "Hindi ma-load ang customer list.");
+        }
+        if (active) {
+          setCustomers(Array.isArray(data.customers) ? data.customers : []);
+        }
+      } catch (error: unknown) {
+        if (active) {
+          setSubmitFeedback({
+            type: "error",
+            message:
+              error instanceof Error
+                ? error.message
+                : "May error habang kinukuha ang customer list.",
+          });
+        }
+      } finally {
+        if (active) setCustomerLoading(false);
+      }
+    };
+
+    void loadCustomers();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const syncOrderIntoList = (updated: OrderRecord) => {
     setOrders((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
     setSelectedOrder(updated);
@@ -676,6 +887,10 @@ export default function OrdersProductionPage() {
       setArtworkRefUrl(job.artworkRefUrl || fallbackOrder?.designLink || "");
       setJobArtworkImage(
         matchedItem?.artworkImage || job.artworkImage || ""
+      );
+      setPlayerLayout(
+        normalizePlayerLayout(matchedItem?.playerLayout) ??
+          createEmptyPlayerLayout()
       );
       setJobInternalNotes(
         job.internalNotes ?? fallbackOrder?.internalNotes ?? ""
@@ -785,33 +1000,85 @@ export default function OrdersProductionPage() {
     }
   };
 
-  const handleJobImageUpload = (file: File | undefined) => {
-    if (!file) return;
-    if (!file.type.startsWith("image/")) {
+  const persistJobArtwork = async (file?: File) => {
+    if (!selectedOrder || !selectedOrderItemId) {
       setSubmitFeedback({
         type: "error",
-        message: "Pumili ng valid na image file (PNG, JPG, WEBP).",
-      });
-      return;
-    }
-    if (file.size > 5 * 1024 * 1024) {
-      setSubmitFeedback({
-        type: "error",
-        message: "Ang image ay lagpas sa 5MB limit.",
+        message: "Pumili muna ng design/job item bago mag-upload ng image.",
       });
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === "string" ? reader.result : "";
-      setJobArtworkImage(result);
+    setSubmitting(true);
+    setSubmitFeedback(null);
+    try {
+      let artworkImage = "";
+      let preparedFile: File | undefined;
+      if (file) {
+        preparedFile = await prepareArtworkImage(file);
+        artworkImage = await readFileAsDataUrl(preparedFile);
+      }
+
+      const res = await fetch(`/api/orders/${selectedOrder.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "save_artwork",
+          orderItemId: selectedOrderItemId,
+          artworkImage,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Hindi na-save ang design image.");
+      }
+      if (!data.order) {
+        throw new Error("Walang order response mula sa server pagkatapos mag-save.");
+      }
+
+      syncOrderIntoList(data.order);
+      setJobArtworkImage(artworkImage);
       setSubmitFeedback({
         type: "success",
-        message: `Na-load na ang image (${file.name}). I-click ang Save Job Changes para ma-save sa database.`,
+        message: `${data.message || "Na-save na ang design image."}${
+          preparedFile
+            ? ` (${(preparedFile.size / 1024).toFixed(1)} KB${
+                file && preparedFile.size < file.size ? ", na-compress" : ""
+              })`
+            : ""
+        }`,
       });
-    };
-    reader.readAsDataURL(file);
+    } catch (err: unknown) {
+      setSubmitFeedback({
+        type: "error",
+        message:
+          err instanceof Error
+            ? err.message
+            : "May error habang sine-save ang design image.",
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleJobImageUpload = (file: File | undefined) => {
+    if (!file) return;
+    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+      setSubmitFeedback({
+        type: "error",
+        message: "PNG, JPG, o WEBP image lang ang puwedeng i-upload.",
+      });
+      return;
+    }
+    if (file.size > MAX_ARTWORK_SOURCE_BYTES) {
+      setSubmitFeedback({
+        type: "error",
+        message: "Ang original image ay lagpas sa 12 MB. Pumili ng mas maliit.",
+      });
+      return;
+    }
+
+    void persistJobArtwork(file);
   };
 
   const handleSaveJobChanges = async () => {
@@ -850,8 +1117,8 @@ export default function OrdersProductionPage() {
           assignedStaff,
           priority: jobPriority,
           artworkRefUrl: artworkRefUrl.trim(),
-          artworkImage: jobArtworkImage,
           internalNotes: jobInternalNotes.trim(),
+          playerLayout,
           qcRemarks: qcRemarks.trim(),
           inspectorName: assignedStaff,
           inspectedAt: `${toIsoDate(new Date())} ${formatTimeLabel(new Date())}`,
@@ -900,7 +1167,19 @@ export default function OrdersProductionPage() {
     }
   };
 
-  const openJobCardInNewTab = async (ord: OrderRecord) => {
+  const openJobCardInNewTab = async (
+    ord: OrderRecord,
+    requestedJob?: JobCardRecord
+  ) => {
+    const printWindow = window.open("", "_blank");
+    if (!printWindow) {
+      setSubmitFeedback({
+        type: "error",
+        message: "I-allow ang pop-ups / new tab para mabuksan ang Job Card.",
+      });
+      return;
+    }
+
     let targetOrder = ord;
     try {
       const res = await fetch(`/api/orders/${ord.id}`, { cache: "no-store" });
@@ -914,8 +1193,15 @@ export default function OrdersProductionPage() {
     }
 
     const jobs = buildJobCardsFromOrder(targetOrder);
-    const activeJob = jobs.find((j) => j.id === selectedJobId) || jobs[0];
+    const activeJob =
+      jobs.find((j) => j.id === (requestedJob?.id || selectedJobId)) ||
+      jobs[0];
     const primaryItem =
+      targetOrder.items.find(
+        (it) =>
+          it.id ===
+          (activeJob?.orderItemId || selectedOrderItemId)
+      ) ||
       targetOrder.items.find(
         (it) =>
           it.designBatch === (activeJob?.designBatch || selectedDesignLabel)
@@ -953,6 +1239,22 @@ export default function OrdersProductionPage() {
       targetOrder.approvalStatus || "Pending Approval"
     }`;
     const playerListLabel = primaryItem?.playerList || "Not supplied";
+    const customJerseyEntries = normalizeCustomJerseyEntries(
+      primaryItem?.customJerseyEntries
+    );
+    const customJerseyRowsHtml = customJerseyEntries.length
+      ? customJerseyEntries
+          .map(
+            (entry) => `
+              <tr>
+                <td style="border:1px solid #cbd5e1;padding:6px 8px">${escapeHtml(entry.jerseyName)}</td>
+                <td style="border:1px solid #cbd5e1;padding:6px 8px">${escapeHtml(entry.jerseyNumber)}</td>
+                <td style="border:1px solid #cbd5e1;padding:6px 8px">${escapeHtml(entry.size)}</td>
+              </tr>
+            `
+          )
+          .join("")
+      : `<tr><td colspan="3" style="border:1px solid #cbd5e1;padding:6px 8px">No custom jersey entries.</td></tr>`;
     const previewImageSrc =
       primaryItem?.artworkImage ||
       jobArtworkImage ||
@@ -979,6 +1281,44 @@ export default function OrdersProductionPage() {
            <img src="${escapeHtml(previewImageSrc)}" alt="Design / Artwork Preview" />
          </div>`
       : `<div class="qc-meta">No uploaded design image attached.</div>`;
+    const printPlayerLayout =
+      primaryItem?.playerLayout || createEmptyPlayerLayout();
+    const printPlayerSummary = getPlayerLayoutSummary(printPlayerLayout);
+    const printPlayerRowsHtml = printPlayerLayout.players
+      .map(
+        (player, index) => `
+          <tr>
+            <td class="player-number">${index + 1}</td>
+            <td>${escapeHtml(player.playerName)}</td>
+            <td>${escapeHtml(player.jerseyNo)}</td>
+            <td>${escapeHtml(player.jerseySize)}</td>
+            <td>${escapeHtml(player.shortSize)}</td>
+            <td class="player-done">${player.layoutDone ? "Done" : ""}</td>
+            <td>${escapeHtml(player.remarks)}</td>
+            <td>${escapeHtml(player.specialInstructions)}</td>
+          </tr>
+        `
+      )
+      .join("");
+    const printSizeSummaryHtml = printPlayerSummary.sizes
+      .map(
+        (row) => `
+          <tr>
+            <td>${escapeHtml(row.size)}</td>
+            <td>${row.jerseyQty}</td>
+            <td>${row.shortQty}</td>
+          </tr>
+        `
+      )
+      .join("");
+    const printVerificationHtml = PLAYER_LAYOUT_VERIFICATION_LABELS.map(
+      ({ key, label }) => `
+        <div class="master-check">
+          <span>${printPlayerLayout.finalVerification[key] ? "☑" : "□"}</span>
+          <span>${escapeHtml(label)}</span>
+        </div>
+      `
+    ).join("");
 
     const qcChecks = [
       {
@@ -1027,15 +1367,6 @@ export default function OrdersProductionPage() {
         `
       )
       .join("");
-
-    const printWindow = window.open("", "_blank");
-    if (!printWindow) {
-      setSubmitFeedback({
-        type: "error",
-        message: "I-allow ang pop-ups / new tab para mabuksan ang Job Card.",
-      });
-      return;
-    }
 
     const html = `<!doctype html>
 <html lang="en">
@@ -1164,10 +1495,143 @@ export default function OrdersProductionPage() {
       border-bottom: 1.5px solid #0f172a;
       font-size: 12.5px;
     }
+    .masterlist-page {
+      page-break-before: always;
+      break-before: page;
+      color: #0f172a;
+      font-size: 9px;
+    }
+    .master-header {
+      background: #1e293b;
+      color: #ffffff;
+      text-align: center;
+      padding: 6px;
+      font-weight: 800;
+      font-size: 14px;
+    }
+    .master-header small {
+      display: block;
+      font-size: 10px;
+    }
+    .master-subtitle {
+      margin: 3px 0 7px;
+      text-align: center;
+      font-size: 8px;
+      font-style: italic;
+    }
+    .master-meta {
+      display: grid;
+      grid-template-columns: 1fr 1fr 0.7fr 1fr;
+      gap: 8px;
+      background: #fef3c7;
+      padding: 6px;
+      margin-bottom: 7px;
+    }
+    .master-meta div {
+      border-bottom: 1px solid #d6b65b;
+      padding: 2px;
+    }
+    .master-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1.7fr) minmax(220px, 1fr);
+      align-items: start;
+      gap: 8px;
+    }
+    .master-player-table,
+    .master-summary-table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+    }
+    .master-player-table th {
+      background: #3f741f;
+      color: #ffffff;
+      text-align: center;
+      font-size: 7px;
+      text-transform: uppercase;
+    }
+    .master-player-table th,
+    .master-player-table td,
+    .master-summary-table th,
+    .master-summary-table td {
+      border: 1px solid #a3a3a3;
+      padding: 2px 3px;
+      overflow-wrap: anywhere;
+    }
+    .master-player-table td {
+      height: 15px;
+    }
+    .master-player-table tbody tr:nth-child(odd) {
+      background: #f3f4f6;
+    }
+    .master-player-table .player-number,
+    .master-player-table .player-done {
+      text-align: center;
+    }
+    .master-panel-title,
+    .master-verification-title {
+      background: #1e293b;
+      color: #ffffff;
+      padding: 4px 6px;
+      font-size: 8px;
+      font-weight: 800;
+    }
+    .master-summary-table {
+      font-size: 7px;
+      text-align: center;
+    }
+    .master-summary-table th {
+      background: #e2e8f0;
+    }
+    .master-artwork {
+      margin-top: 7px;
+      border: 1px solid #94a3b8;
+      padding: 4px;
+      min-height: 100px;
+      text-align: center;
+    }
+    .master-artwork img {
+      max-width: 100%;
+      max-height: 230px;
+      object-fit: contain;
+    }
+    .master-verification {
+      margin-top: 8px;
+    }
+    .master-check-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
+      padding: 5px 0;
+    }
+    .master-check {
+      display: flex;
+      gap: 4px;
+      border-bottom: 1px dotted #cbd5e1;
+      padding: 2px;
+    }
+    .master-signoffs {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+      margin-top: 9px;
+      font-weight: 700;
+    }
+    .master-important {
+      margin-top: 8px;
+      color: #b91c1c;
+      text-align: center;
+      font-weight: 800;
+      font-size: 8px;
+    }
+    @page {
+      size: landscape;
+      margin: 10mm;
+    }
     @media print {
       body { background: #ffffff; padding: 0; }
       .toolbar { display: none; }
-      .sheet { border: none; padding: 8px 12px; }
+      .sheet { max-width: none; border: none; padding: 8px 12px; }
     }
   </style>
 </head>
@@ -1231,6 +1695,18 @@ export default function OrdersProductionPage() {
       <div class="spec-row"><span class="k">Player List</span><span class="v">${escapeHtml(playerListLabel)}</span></div>
     </div>
 
+    <div class="block-title">Custom Jersey Details</div>
+    <table style="width:100%;border-collapse:collapse;font-size:11px;margin-bottom:12px">
+      <thead>
+        <tr style="background:#eff6ff">
+          <th style="border:1px solid #cbd5e1;padding:6px 8px;text-align:left">Jersey Name</th>
+          <th style="border:1px solid #cbd5e1;padding:6px 8px;text-align:left">Jersey Number</th>
+          <th style="border:1px solid #cbd5e1;padding:6px 8px;text-align:left">Size</th>
+        </tr>
+      </thead>
+      <tbody>${customJerseyRowsHtml}</tbody>
+    </table>
+
     <div class="block-title">Quality Control</div>
     <div class="line-list">
       ${qcRowsHtml}
@@ -1239,6 +1715,71 @@ export default function OrdersProductionPage() {
       </div>
       <div class="remarks-line">
         <span class="k">Remarks:</span> <span class="v">${escapeHtml(remarksSummary)}</span>
+      </div>
+    </div>
+
+    <div class="masterlist-page">
+      <div class="master-header">
+        WOOP PRINTS
+        <small>FULL SUBLIMATION — PLAYER LAYOUT MASTERLIST</small>
+      </div>
+      <div class="master-subtitle">Complete and verify every player before layout, printing, and cutting.</div>
+      <div class="master-meta">
+        <div><strong>ORDER:</strong> ${escapeHtml(targetOrder.orderNo)}</div>
+        <div><strong>CUSTOMER:</strong> ${escapeHtml(targetOrder.customerName)}</div>
+        <div><strong>DATE:</strong> ${escapeHtml(targetOrder.orderDate)}</div>
+        <div><strong>PRODUCT:</strong> ${escapeHtml(productService)}</div>
+      </div>
+      <div class="master-layout">
+        <div>
+          <table class="master-player-table">
+            <thead>
+              <tr>
+                <th style="width: 4%">No.</th>
+                <th style="width: 22%">Player Name (Exact Spelling)</th>
+                <th style="width: 9%">Jersey No.</th>
+                <th style="width: 10%">Jersey Size</th>
+                <th style="width: 10%">Short Size</th>
+                <th style="width: 9%">Layout Done</th>
+                <th style="width: 15%">Remarks</th>
+                <th style="width: 21%">Special Instructions</th>
+              </tr>
+            </thead>
+            <tbody>${printPlayerRowsHtml}</tbody>
+          </table>
+        </div>
+        <div>
+          <div class="master-panel-title">SIZE SUMMARY</div>
+          <table class="master-summary-table">
+            <thead>
+              <tr><th>Size</th><th>Jersey Qty</th><th>Short Qty</th></tr>
+            </thead>
+            <tbody>
+              ${printSizeSummaryHtml}
+              <tr><th>TOTAL PLAYERS</th><td colspan="2">${printPlayerSummary.totalPlayers}</td></tr>
+              <tr><th>LAYOUT DONE</th><td colspan="2">${printPlayerSummary.layoutDone}</td></tr>
+            </tbody>
+          </table>
+          <div class="master-artwork">
+            ${
+              previewImageSrc
+                ? `<img src="${escapeHtml(previewImageSrc)}" alt="Design artwork" />`
+                : "No artwork image uploaded"
+            }
+          </div>
+        </div>
+      </div>
+      <div class="master-verification">
+        <div class="master-verification-title">FINAL VERIFICATION</div>
+        <div class="master-check-grid">${printVerificationHtml}</div>
+      </div>
+      <div class="master-signoffs">
+        <div>LAYOUT ARTIST: ${escapeHtml(printPlayerLayout.layoutArtist || "________________")}</div>
+        <div>CHECKED BY: ${escapeHtml(printPlayerLayout.checkedBy || "________________")}</div>
+        <div>APPROVED FOR PRINTING: ${escapeHtml(printPlayerLayout.approvedForPrinting || "________________")}</div>
+      </div>
+      <div class="master-important">
+        IMPORTANT: Do not print if any player name, number, jersey size, short size, or player count is missing or unverified.
       </div>
     </div>
   </div>
@@ -1456,6 +1997,8 @@ export default function OrdersProductionPage() {
     setCustomerType("Individual");
     setContactInfo("");
     setCustomerAddress("");
+    setCustomerMode("existing");
+    setSelectedCustomerId("");
     setDeliveryMethod("Store Pickup");
     setDeliveryAddress("");
 
@@ -1491,6 +2034,58 @@ export default function OrdersProductionPage() {
     setSubmitFeedback(null);
     setActiveKind(kind);
   };
+
+  const handleCustomerModeChange = (mode: "existing" | "new") => {
+    setCustomerMode(mode);
+    setSelectedCustomerId("");
+    setCustomerName("");
+    setCustomerType("Individual");
+    setContactInfo("");
+    setCustomerAddress("");
+    setDeliveryAddress("");
+  };
+
+  const handleSelectExistingCustomer = (customerId: string) => {
+    setSelectedCustomerId(customerId);
+    const customer = customers.find((entry) => entry.id === customerId);
+    if (!customer) {
+      setCustomerName("");
+      setCustomerType("Individual");
+      setContactInfo("");
+      setCustomerAddress("");
+      return;
+    }
+
+    const contactInfo =
+      customer.contactInfo === "—" ? "" : customer.contactInfo;
+    const address = customer.address === "—" ? "" : customer.address;
+    setCustomerName(customer.clientName);
+    setCustomerType(customer.customerType || "Individual");
+    setContactInfo(contactInfo);
+    setCustomerAddress(address);
+    setDeliveryAddress(address);
+  };
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const requestedKind = params.get("create");
+    if (
+      requestedKind !== "combined" &&
+      requestedKind !== "per_piece" &&
+      requestedKind !== "prints"
+    ) {
+      return;
+    }
+
+    resetOrderForm();
+    setSubmitFeedback(null);
+    setActiveKind(requestedKind);
+    window.history.replaceState(
+      window.history.state,
+      "",
+      "/dashboard/orders-production"
+    );
+  }, []);
 
   const handleSelectCatalogProduct = (itemId: string, productId: string) => {
     const prod = catalogProducts.find((p) => p.id === productId);
@@ -1626,6 +2221,88 @@ export default function OrdersProductionPage() {
     );
   };
 
+  const handleToggleCustomJersey = (itemId: string, checked: boolean) => {
+    setItems((prev) =>
+      prev.map((row) => {
+        if (row.id !== itemId) return row;
+        const currentJersey = normalizeJerseyDetails(row.jerseyDetails, true);
+        return {
+          ...row,
+          jerseyDetails: {
+            ...currentJersey,
+            enabled: true,
+            customJersey: checked,
+            customJerseyEntries:
+              checked && currentJersey.customJerseyEntries.length === 0
+                ? [createEmptyCustomJerseyEntry()]
+                : currentJersey.customJerseyEntries,
+          },
+        };
+      })
+    );
+  };
+
+  const handleAddCustomJerseyEntry = (itemId: string) => {
+    setItems((prev) =>
+      prev.map((row) => {
+        if (row.id !== itemId) return row;
+        const currentJersey = normalizeJerseyDetails(row.jerseyDetails, true);
+        return {
+          ...row,
+          jerseyDetails: {
+            ...currentJersey,
+            customJerseyEntries: [
+              ...currentJersey.customJerseyEntries,
+              createEmptyCustomJerseyEntry(),
+            ],
+          },
+        };
+      })
+    );
+  };
+
+  const handleUpdateCustomJerseyEntry = (
+    itemId: string,
+    entryId: string,
+    field: "jerseyName" | "jerseyNumber" | "size",
+    value: string
+  ) => {
+    setItems((prev) =>
+      prev.map((row) => {
+        if (row.id !== itemId) return row;
+        const currentJersey = normalizeJerseyDetails(row.jerseyDetails, true);
+        return {
+          ...row,
+          jerseyDetails: {
+            ...currentJersey,
+            customJerseyEntries: currentJersey.customJerseyEntries.map(
+              (entry) =>
+                entry.id === entryId ? { ...entry, [field]: value } : entry
+            ),
+          },
+        };
+      })
+    );
+  };
+
+  const handleRemoveCustomJerseyEntry = (itemId: string, entryId: string) => {
+    setItems((prev) =>
+      prev.map((row) => {
+        if (row.id !== itemId) return row;
+        const currentJersey = normalizeJerseyDetails(row.jerseyDetails, true);
+        return {
+          ...row,
+          jerseyDetails: {
+            ...currentJersey,
+            customJerseyEntries: currentJersey.customJerseyEntries.filter(
+              (entry) => entry.id !== entryId
+            ),
+          },
+        };
+      })
+    );
+  };
+
   const handlePlayerListFileChange = (
     itemId: string,
     file: File | undefined
@@ -1724,10 +2401,49 @@ export default function OrdersProductionPage() {
 
   const handleSaveOrder = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeKind || !customerName.trim()) {
+    if (
+      !activeKind ||
+      !customerName.trim() ||
+      (customerMode === "existing" && !selectedCustomerId)
+    ) {
       setSubmitFeedback({
         type: "error",
-        message: "Paki-lagay ang Customer Name bago i-save ang order.",
+        message:
+          customerMode === "existing"
+            ? "Pumili muna ng existing customer, o piliin ang New Customer."
+            : "Paki-lagay ang Customer Name bago i-save ang order.",
+      });
+      return;
+    }
+
+    const hasIncompleteCustomJerseyEntry = items.some((row) => {
+      const jersey = normalizeJerseyDetails(row.jerseyDetails);
+      if (!jersey.customJersey) return false;
+      const entries = normalizeCustomJerseyEntries(
+        jersey.customJerseyEntries
+      ).filter(
+        (entry) =>
+          Boolean(
+            entry.jerseyName.trim() ||
+              entry.jerseyNumber.trim() ||
+              entry.size.trim()
+          )
+      );
+      return (
+        entries.length === 0 ||
+        entries.some(
+          (entry) =>
+            !entry.jerseyName.trim() ||
+            !entry.jerseyNumber.trim() ||
+            !entry.size.trim()
+        )
+      );
+    });
+    if (hasIncompleteCustomJerseyEntry) {
+      setSubmitFeedback({
+        type: "error",
+        message:
+          "Punan ang Jersey Name, Jersey Number, at Size sa bawat Custom Jersey entry bago i-save.",
       });
       return;
     }
@@ -1775,6 +2491,7 @@ export default function OrdersProductionPage() {
               jd.customName ? "Name" : "",
               jd.customNumber ? "Number" : "",
               jd.customLogo ? "Logo" : "",
+              jd.customJersey ? "Custom Jersey" : "",
             ].filter(Boolean);
 
             const sizesSummary = jd.enabled
@@ -1802,6 +2519,19 @@ export default function OrdersProductionPage() {
               customization:
                 activeCustoms.length > 0 ? activeCustoms.join(", ") : undefined,
               playerList: playerListSummary || undefined,
+              customJersey: jd.customJersey,
+              customJerseyEntries: jd.customJersey
+                ? normalizeCustomJerseyEntries(
+                    jd.customJerseyEntries
+                  ).filter(
+                    (entry) =>
+                      Boolean(
+                        entry.jerseyName.trim() &&
+                          entry.jerseyNumber.trim() &&
+                          entry.size.trim()
+                      )
+                  )
+                : [],
               artworkImage: row.artworkImage || undefined,
             };
           }),
@@ -1819,6 +2549,21 @@ export default function OrdersProductionPage() {
 
       if (data.order) {
         setOrders((prev) => [data.order, ...prev]);
+        const savedCustomer: CustomerOption = {
+          id: String(data.order.id),
+          clientName: String(data.order.customerName || customerName.trim()),
+          customerType: String(data.order.customerType || customerType),
+          contactInfo: String(data.order.contactInfo || contactInfo.trim()),
+          address: String(data.order.customerAddress || customerAddress),
+        };
+        setCustomers((prev) => [
+          savedCustomer,
+          ...prev.filter(
+            (customer) =>
+              customer.clientName.toLowerCase() !==
+              savedCustomer.clientName.toLowerCase()
+          ),
+        ]);
       }
       setActiveKind(null);
       setSubmitFeedback({
@@ -1889,6 +2634,44 @@ export default function OrdersProductionPage() {
     },
   ];
 
+  const updatePlayerLayoutRow = <K extends keyof PlayerLayoutRow,>(
+    index: number,
+    field: K,
+    value: PlayerLayoutRow[K]
+  ) => {
+    setPlayerLayout((current) => ({
+      ...current,
+      players: current.players.map((player, rowIndex) =>
+        rowIndex === index ? { ...player, [field]: value } : player
+      ),
+    }));
+  };
+
+  const updatePlayerLayoutVerification = (
+    key: PlayerLayoutVerificationKey,
+    value: boolean
+  ) => {
+    setPlayerLayout((current) => ({
+      ...current,
+      finalVerification: {
+        ...current.finalVerification,
+        [key]: value,
+      },
+    }));
+  };
+
+  const updatePlayerLayoutSignoff = (
+    key: "layoutArtist" | "checkedBy" | "approvedForPrinting",
+    value: string
+  ) => {
+    setPlayerLayout((current) => ({
+      ...current,
+      [key]: value,
+    }));
+  };
+
+  const playerLayoutSummary = getPlayerLayoutSummary(playerLayout);
+
   const inputCls =
     "h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 shadow-2xs transition focus:border-blue-500 focus:outline-none";
   const readonlyBoxCls =
@@ -1899,7 +2682,7 @@ export default function OrdersProductionPage() {
   return (
     <div className="mx-auto max-w-7xl space-y-6">
       {/* Submit Response Banner */}
-      {submitFeedback && (
+      {submitFeedback && !activeActionModal && !activeKind && (
         <div
           role="alert"
           className={`flex items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs font-semibold shadow-2xs ${
@@ -2451,6 +3234,92 @@ export default function OrdersProductionPage() {
                                 Notes: {it.details}
                               </div>
                             )}
+                            {it.playerLayout &&
+                              it.playerLayout.players.some((player) =>
+                                player.playerName.trim()
+                              ) && (
+                                <div className="mt-2 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+                                  <div className="border-b border-slate-200 bg-slate-900 px-2.5 py-1.5 text-[10px] font-bold text-white">
+                                    PLAYER LAYOUT MASTERLIST ·{" "}
+                                    {
+                                      getPlayerLayoutSummary(it.playerLayout)
+                                        .totalPlayers
+                                    }{" "}
+                                    PLAYERS
+                                  </div>
+                                  <table className="w-full min-w-[900px] border-collapse text-[10px]">
+                                    <thead className="bg-green-800 text-left text-white">
+                                      <tr>
+                                        <th className="border border-slate-300 px-2 py-1">
+                                          Player Name
+                                        </th>
+                                        <th className="border border-slate-300 px-2 py-1">
+                                          Jersey No.
+                                        </th>
+                                        <th className="border border-slate-300 px-2 py-1">
+                                          Jersey Size
+                                        </th>
+                                        <th className="border border-slate-300 px-2 py-1">
+                                          Short Size
+                                        </th>
+                                        <th className="border border-slate-300 px-2 py-1">
+                                          Layout
+                                        </th>
+                                        <th className="border border-slate-300 px-2 py-1">
+                                          Remarks
+                                        </th>
+                                        <th className="border border-slate-300 px-2 py-1">
+                                          Special Instructions
+                                        </th>
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      {it.playerLayout.players
+                                        .filter((player) =>
+                                          player.playerName.trim()
+                                        )
+                                        .map((player, playerIndex) => (
+                                          <tr key={playerIndex}>
+                                            <td className="border border-slate-200 px-2 py-1">
+                                              {player.playerName}
+                                            </td>
+                                            <td className="border border-slate-200 px-2 py-1">
+                                              {player.jerseyNo || "—"}
+                                            </td>
+                                            <td className="border border-slate-200 px-2 py-1">
+                                              {player.jerseySize || "—"}
+                                            </td>
+                                            <td className="border border-slate-200 px-2 py-1">
+                                              {player.shortSize || "—"}
+                                            </td>
+                                            <td className="border border-slate-200 px-2 py-1">
+                                              {player.layoutDone ? "Done" : "Pending"}
+                                            </td>
+                                            <td className="border border-slate-200 px-2 py-1">
+                                              {player.remarks || "—"}
+                                            </td>
+                                            <td className="border border-slate-200 px-2 py-1">
+                                              {player.specialInstructions || "—"}
+                                            </td>
+                                          </tr>
+                                        ))}
+                                    </tbody>
+                                  </table>
+                                  <div className="border-t border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[10px] text-slate-600">
+                                    Final verification:{" "}
+                                    {
+                                      PLAYER_LAYOUT_VERIFICATION_LABELS.filter(
+                                        ({ key }) =>
+                                          it.playerLayout?.finalVerification[key]
+                                      ).length
+                                    }
+                                    /{PLAYER_LAYOUT_VERIFICATION_LABELS.length}{" "}
+                                    · Layout artist:{" "}
+                                    {it.playerLayout.layoutArtist || "—"} ·
+                                    Checked by: {it.playerLayout.checkedBy || "—"}
+                                  </div>
+                                </div>
+                              )}
                           </div>
 
                           <div className="text-left sm:text-right">
@@ -2655,7 +3524,7 @@ export default function OrdersProductionPage() {
       {/* PRODUCTION JOBS MODAL (with Image Upload for Job Card) */}
       {activeActionModal === "jobs" && selectedOrder && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
-          <div className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
+          <div className="flex max-h-[94vh] w-full max-w-7xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-6 py-4">
               <div>
                 <h3 className="text-base font-bold text-slate-900">
@@ -2730,8 +3599,7 @@ export default function OrdersProductionPage() {
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleSelectJobCard(job);
-                          openJobCardInNewTab(selectedOrder);
+                          void openJobCardInNewTab(selectedOrder, job);
                         }}
                         className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
                       >
@@ -2798,46 +3666,388 @@ export default function OrdersProductionPage() {
                   </div>
                 </div>
 
-                {/* Upload Design Image for View / Print Job Card */}
-                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                <section className="overflow-hidden rounded-xl border border-slate-300 bg-white">
+                  <header className="bg-slate-900 px-4 py-2 text-center text-white">
+                    <div className="text-sm font-extrabold tracking-wide">
+                      WOOP PRINTS
+                    </div>
+                    <div className="text-[11px] font-bold tracking-wide">
+                      FULL SUBLIMATION — PLAYER LAYOUT MASTERLIST
+                    </div>
+                    <p className="mt-0.5 text-[10px] italic text-slate-300">
+                      Complete and verify every player before layout, printing,
+                      and cutting. {PLAYER_LAYOUT_ROW_COUNT} player slots.
+                    </p>
+                  </header>
+
+                  <div className="grid gap-2 bg-amber-50 p-3 text-[11px] sm:grid-cols-2 lg:grid-cols-4">
                     <div>
-                      <div className="text-[11px] font-bold text-slate-800">
-                        Design / Artwork Image (Lalabas sa View / Print Job Card)
-                      </div>
-                      <div className="text-[10px] text-slate-500">
-                        PNG, JPG, o WEBP · Max 5MB
+                      <span className="font-bold text-slate-600">ORDER</span>
+                      <div className="border-b border-amber-300 font-semibold text-slate-900">
+                        {selectedOrder.orderNo}
                       </div>
                     </div>
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-[11px] font-semibold text-blue-700 hover:bg-blue-100">
-                      <ImagePlus className="h-3.5 w-3.5" />
-                      <span>Upload Image</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        onChange={(e) => handleJobImageUpload(e.target.files?.[0])}
-                        className="hidden"
-                      />
-                    </label>
+                    <div>
+                      <span className="font-bold text-slate-600">CUSTOMER</span>
+                      <div className="border-b border-amber-300 font-semibold text-slate-900">
+                        {selectedOrder.customerName}
+                      </div>
+                    </div>
+                    <div>
+                      <span className="font-bold text-slate-600">DATE</span>
+                      <div className="border-b border-amber-300 font-semibold text-slate-900">
+                        {formatReadableDate(selectedOrder.orderDate)}
+                      </div>
+                    </div>
+                    <div>
+                      <span className="font-bold text-slate-600">PRODUCT</span>
+                      <div className="border-b border-amber-300 font-semibold text-slate-900">
+                        {selectedOrder.items.find(
+                          (item) => item.id === selectedOrderItemId
+                        )?.productName || selectedDesignLabel}
+                      </div>
+                    </div>
                   </div>
 
-                  {jobArtworkImage && (
-                    <div className="mt-2.5 flex items-start gap-3">
-                      <img
-                        src={jobArtworkImage}
-                        alt="Job Card Preview"
-                        className="h-24 w-24 rounded-lg border border-slate-200 bg-white object-contain"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setJobArtworkImage("")}
-                        className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100"
-                      >
-                        Remove Image
-                      </button>
+                  <div className="grid gap-3 p-3 xl:grid-cols-[minmax(0,1.7fr)_minmax(320px,1fr)]">
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[980px] border-collapse text-[10px]">
+                        <thead>
+                          <tr className="bg-green-800 text-left font-bold text-white">
+                            <th className="border border-slate-400 px-1.5 py-2 text-center">
+                              No.
+                            </th>
+                            <th className="border border-slate-400 px-1.5 py-2">
+                              Player Name (Exact Spelling)
+                            </th>
+                            <th className="border border-slate-400 px-1.5 py-2">
+                              Jersey No.
+                            </th>
+                            <th className="border border-slate-400 px-1.5 py-2">
+                              Jersey Size
+                            </th>
+                            <th className="border border-slate-400 px-1.5 py-2">
+                              Short Size
+                            </th>
+                            <th className="border border-slate-400 px-1.5 py-2 text-center">
+                              Layout Done
+                            </th>
+                            <th className="border border-slate-400 px-1.5 py-2">
+                              Remarks
+                            </th>
+                            <th className="border border-slate-400 px-1.5 py-2">
+                              Special Instructions
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {playerLayout.players.map((player, index) => (
+                            <tr
+                              key={index}
+                              className={
+                                index % 2 === 0 ? "bg-slate-50" : "bg-white"
+                              }
+                            >
+                              <td className="border border-slate-300 px-1.5 py-1 text-center font-semibold text-slate-700">
+                                {index + 1}
+                              </td>
+                              <td className="border border-slate-300 p-0.5">
+                                <input
+                                  aria-label={`Player ${index + 1} name`}
+                                  value={player.playerName}
+                                  onChange={(e) =>
+                                    updatePlayerLayoutRow(
+                                      index,
+                                      "playerName",
+                                      e.target.value
+                                    )
+                                  }
+                                  maxLength={120}
+                                  className="h-7 w-full min-w-32 bg-transparent px-1.5 text-[11px] text-slate-900 outline-none focus:bg-blue-50"
+                                />
+                              </td>
+                              <td className="border border-slate-300 p-0.5">
+                                <input
+                                  aria-label={`Player ${index + 1} jersey number`}
+                                  value={player.jerseyNo}
+                                  onChange={(e) =>
+                                    updatePlayerLayoutRow(
+                                      index,
+                                      "jerseyNo",
+                                      e.target.value
+                                    )
+                                  }
+                                  maxLength={20}
+                                  className="h-7 w-16 bg-transparent px-1.5 text-[11px] text-slate-900 outline-none focus:bg-blue-50"
+                                />
+                              </td>
+                              {(
+                                ["jerseySize", "shortSize"] as const
+                              ).map((field) => (
+                                <td
+                                  key={field}
+                                  className="border border-slate-300 p-0.5"
+                                >
+                                  <select
+                                    aria-label={`Player ${index + 1} ${field === "jerseySize" ? "jersey" : "short"} size`}
+                                    value={player[field]}
+                                    onChange={(e) =>
+                                      updatePlayerLayoutRow(
+                                        index,
+                                        field,
+                                        e.target.value
+                                      )
+                                    }
+                                    className="h-7 w-full min-w-20 bg-transparent px-1 text-[10px] text-slate-900 outline-none focus:bg-blue-50"
+                                  >
+                                    <option value="">—</option>
+                                    {PLAYER_SIZE_OPTIONS.map((size) => (
+                                      <option key={size} value={size}>
+                                        {size}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </td>
+                              ))}
+                              <td className="border border-slate-300 px-1.5 py-1 text-center">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Player ${index + 1} layout done`}
+                                  checked={player.layoutDone}
+                                  onChange={(e) =>
+                                    updatePlayerLayoutRow(
+                                      index,
+                                      "layoutDone",
+                                      e.target.checked
+                                    )
+                                  }
+                                  className="h-3.5 w-3.5 rounded border-slate-400 text-green-700"
+                                />
+                              </td>
+                              {(
+                                ["remarks", "specialInstructions"] as const
+                              ).map((field) => (
+                                <td
+                                  key={field}
+                                  className="border border-slate-300 p-0.5"
+                                >
+                                  <input
+                                    aria-label={`Player ${index + 1} ${field === "remarks" ? "remarks" : "special instructions"}`}
+                                    value={player[field]}
+                                    onChange={(e) =>
+                                      updatePlayerLayoutRow(
+                                        index,
+                                        field,
+                                        e.target.value
+                                      )
+                                    }
+                                    maxLength={300}
+                                    className="h-7 w-full min-w-24 bg-transparent px-1.5 text-[10px] text-slate-900 outline-none focus:bg-blue-50"
+                                  />
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
-                  )}
-                </div>
+
+                    <aside className="space-y-3">
+                      <div className="overflow-hidden rounded-lg border border-slate-300">
+                        <div className="bg-slate-900 px-3 py-2 text-center text-[11px] font-bold text-white">
+                          SIZE SUMMARY
+                        </div>
+                        <div className="overflow-x-auto">
+                          <table className="w-full min-w-[300px] border-collapse text-[10px]">
+                            <thead className="bg-slate-100 text-slate-700">
+                              <tr>
+                                <th className="border border-slate-300 px-2 py-1.5">
+                                  Size
+                                </th>
+                                <th className="border border-slate-300 px-2 py-1.5">
+                                  Jersey Qty
+                                </th>
+                                <th className="border border-slate-300 px-2 py-1.5">
+                                  Short Qty
+                                </th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {playerLayoutSummary.sizes.map((row) => (
+                                <tr key={row.size}>
+                                  <td className="border border-slate-300 px-2 py-1 font-semibold">
+                                    {row.size}
+                                  </td>
+                                  <td className="border border-slate-300 px-2 py-1 text-center">
+                                    {row.jerseyQty}
+                                  </td>
+                                  <td className="border border-slate-300 px-2 py-1 text-center">
+                                    {row.shortQty}
+                                  </td>
+                                </tr>
+                              ))}
+                              <tr className="bg-emerald-50 font-bold">
+                                <td className="border border-slate-300 px-2 py-1">
+                                  TOTAL PLAYERS
+                                </td>
+                                <td
+                                  colSpan={2}
+                                  className="border border-slate-300 px-2 py-1 text-center"
+                                >
+                                  {playerLayoutSummary.totalPlayers}
+                                </td>
+                              </tr>
+                              <tr className="bg-emerald-50 font-bold">
+                                <td className="border border-slate-300 px-2 py-1">
+                                  LAYOUT DONE
+                                </td>
+                                <td
+                                  colSpan={2}
+                                  className="border border-slate-300 px-2 py-1 text-center"
+                                >
+                                  {playerLayoutSummary.layoutDone}
+                                </td>
+                              </tr>
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+
+                      <div className="overflow-hidden rounded-lg border border-slate-300 bg-slate-50">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2">
+                          <div>
+                            <div className="text-[11px] font-bold text-slate-800">
+                              Design / Artwork Image
+                            </div>
+                            <div className="text-[10px] text-slate-500">
+                              Max 500 KB · auto-compress up to 12 MB
+                            </div>
+                          </div>
+                          <label
+                            className={`inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-[11px] font-semibold text-blue-700 ${
+                              submitting
+                                ? "cursor-not-allowed opacity-60"
+                                : "cursor-pointer hover:bg-blue-100"
+                            }`}
+                          >
+                            <ImagePlus className="h-3.5 w-3.5" />
+                            <span>
+                              {submitting ? "Uploading..." : "Upload Image"}
+                            </span>
+                            <input
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp"
+                              disabled={submitting}
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                e.currentTarget.value = "";
+                                handleJobImageUpload(file);
+                              }}
+                              className="hidden"
+                            />
+                          </label>
+                        </div>
+                        {jobArtworkImage ? (
+                          <div className="p-2">
+                            <img
+                              src={jobArtworkImage}
+                              alt="Job Card artwork preview"
+                              className="max-h-64 w-full rounded-md border border-slate-200 bg-white object-contain"
+                            />
+                            <button
+                              type="button"
+                              disabled={submitting}
+                              onClick={() => void persistJobArtwork()}
+                              className="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-60"
+                            >
+                              Remove Image
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex min-h-40 items-center justify-center px-4 text-center text-[11px] text-slate-400">
+                            No artwork uploaded. Upload the approved design to
+                            include it on the printed masterlist.
+                          </div>
+                        )}
+                      </div>
+                    </aside>
+                  </div>
+
+                  <div className="border-t border-slate-200 p-3">
+                    <div className="mb-2 bg-slate-900 px-3 py-1.5 text-[11px] font-bold text-white">
+                      FINAL VERIFICATION
+                    </div>
+                    <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                      {PLAYER_LAYOUT_VERIFICATION_LABELS.map(({ key, label }) => (
+                        <label
+                          key={key}
+                          className="flex items-start gap-2 text-[10px] leading-4 text-slate-700"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={playerLayout.finalVerification[key]}
+                            onChange={(e) =>
+                              updatePlayerLayoutVerification(
+                                key,
+                                e.target.checked
+                              )
+                            }
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-slate-400 text-blue-700"
+                          />
+                          <span>{label}</span>
+                        </label>
+                      ))}
+                    </div>
+                    <div className="mt-3 grid gap-2 border-t border-dashed border-slate-300 pt-2 text-[10px] sm:grid-cols-3">
+                      <label className="font-bold text-slate-700">
+                        LAYOUT ARTIST
+                        <input
+                          value={playerLayout.layoutArtist}
+                          onChange={(e) =>
+                            updatePlayerLayoutSignoff(
+                              "layoutArtist",
+                              e.target.value
+                            )
+                          }
+                          maxLength={120}
+                          className="mt-1 h-8 w-full border-b border-slate-400 bg-transparent px-1 font-normal outline-none focus:border-blue-500"
+                        />
+                      </label>
+                      <label className="font-bold text-slate-700">
+                        CHECKED BY
+                        <input
+                          value={playerLayout.checkedBy}
+                          onChange={(e) =>
+                            updatePlayerLayoutSignoff(
+                              "checkedBy",
+                              e.target.value
+                            )
+                          }
+                          maxLength={120}
+                          className="mt-1 h-8 w-full border-b border-slate-400 bg-transparent px-1 font-normal outline-none focus:border-blue-500"
+                        />
+                      </label>
+                      <label className="font-bold text-slate-700">
+                        APPROVED FOR PRINTING
+                        <input
+                          value={playerLayout.approvedForPrinting}
+                          onChange={(e) =>
+                            updatePlayerLayoutSignoff(
+                              "approvedForPrinting",
+                              e.target.value
+                            )
+                          }
+                          maxLength={120}
+                          className="mt-1 h-8 w-full border-b border-slate-400 bg-transparent px-1 font-normal outline-none focus:border-blue-500"
+                        />
+                      </label>
+                    </div>
+                    <p className="mt-2 text-center text-[10px] font-bold text-rose-700">
+                      IMPORTANT: Do not print if any player name, number, size,
+                      or required artwork is missing.
+                    </p>
+                  </div>
+                </section>
 
                 <div className="flex items-center justify-end gap-2 pt-2">
                   <button
@@ -2853,7 +4063,7 @@ export default function OrdersProductionPage() {
                     onClick={handleSaveJobChanges}
                     className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
                   >
-                    {submitting ? "Saving..." : "Save Job Changes"}
+                    {submitting ? "Saving..." : "Save Job & Masterlist"}
                   </button>
                 </div>
               </div>
@@ -2970,17 +4180,93 @@ export default function OrdersProductionPage() {
                     Section B — Customer &amp; Delivery
                   </h4>
                 </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleCustomerModeChange("existing")}
+                    className={`rounded-lg border-2 px-3 py-2 text-xs font-bold transition ${
+                      customerMode === "existing"
+                        ? "border-indigo-600 bg-indigo-600 text-white shadow-sm"
+                        : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    Select Existing Customer
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleCustomerModeChange("new")}
+                    className={`rounded-lg border-2 px-3 py-2 text-xs font-bold transition ${
+                      customerMode === "new"
+                        ? "border-emerald-600 bg-emerald-600 text-white shadow-sm"
+                        : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    + New Customer
+                  </button>
+                </div>
+                {customerMode === "existing" && (
+                  <div>
+                    <label
+                      htmlFor="f_existingCustomer"
+                      className={fieldLabelCls}
+                    >
+                      Existing Customer *
+                    </label>
+                    <select
+                      id="f_existingCustomer"
+                      required
+                      value={selectedCustomerId}
+                      onChange={(e) =>
+                        handleSelectExistingCustomer(e.target.value)
+                      }
+                      className={`${inputCls} border-2 border-indigo-200 bg-indigo-50/50 font-semibold`}
+                    >
+                      <option value="">
+                        {customerLoading
+                          ? "Loading customers..."
+                          : customers.length
+                            ? "— Choose a customer —"
+                            : "No existing customers found"}
+                      </option>
+                      {customers.map((customer) => (
+                        <option key={customer.id} value={customer.id}>
+                          {customer.clientName}
+                          {customer.contactInfo && customer.contactInfo !== "—"
+                            ? ` · ${customer.contactInfo}`
+                            : ""}
+                        </option>
+                      ))}
+                    </select>
+                    {!customerLoading && customers.length === 0 && (
+                      <p className="mt-1 text-[11px] font-medium text-amber-700">
+                        Walang customer record pa. Piliin ang New Customer para
+                        magpatuloy.
+                      </p>
+                    )}
+                  </div>
+                )}
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <div>
                     <label className={fieldLabelCls}>Customer Name *</label>
-                    <input
-                      type="text"
-                      required
-                      value={customerName}
-                      onChange={(e) => setCustomerName(e.target.value)}
-                      placeholder="Full name or team"
-                      className={inputCls}
-                    />
+                    {customerMode === "existing" ? (
+                      <input
+                        type="text"
+                        required
+                        readOnly
+                        value={customerName}
+                        placeholder="Select an existing customer above"
+                        className={`${inputCls} border-2 border-slate-200 bg-slate-100 font-semibold`}
+                      />
+                    ) : (
+                      <input
+                        type="text"
+                        required
+                        value={customerName}
+                        onChange={(e) => setCustomerName(e.target.value)}
+                        placeholder="Full name or team"
+                        className={`${inputCls} border-2 border-emerald-200`}
+                      />
+                    )}
                   </div>
                   <div>
                     <label htmlFor="f_customerType" className={fieldLabelCls}>
@@ -2990,7 +4276,8 @@ export default function OrdersProductionPage() {
                       id="f_customerType"
                       value={customerType}
                       onChange={(e) => setCustomerType(e.target.value)}
-                      className={inputCls}
+                      disabled={customerMode === "existing"}
+                      className={`${inputCls} border-2 border-slate-200 disabled:bg-slate-100 disabled:text-slate-600`}
                     >
                       <option value="Individual">Individual</option>
                       <option value="Team">Team</option>
@@ -3010,7 +4297,8 @@ export default function OrdersProductionPage() {
                       value={contactInfo}
                       onChange={(e) => setContactInfo(e.target.value)}
                       placeholder="Mobile / FB / Email"
-                      className={inputCls}
+                      readOnly={customerMode === "existing"}
+                      className={`${inputCls} border-2 border-slate-200 read-only:bg-slate-100`}
                     />
                   </div>
                 </div>
@@ -3022,7 +4310,8 @@ export default function OrdersProductionPage() {
                       type="text"
                       value={customerAddress}
                       onChange={(e) => setCustomerAddress(e.target.value)}
-                      className={inputCls}
+                      readOnly={customerMode === "existing"}
+                      className={`${inputCls} border-2 border-slate-200 read-only:bg-slate-100`}
                     />
                   </div>
                   <div>
@@ -3210,33 +4499,52 @@ export default function OrdersProductionPage() {
                           </div>
                           <div>
                             <label className={fieldLabelCls}>
-                              Jersey Details Toggle
+                              Jersey Details
                             </label>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setItems((prev) =>
-                                  prev.map((item) =>
-                                    item.id === row.id
-                                      ? {
-                                          ...item,
-                                          jerseyDetails: {
-                                            ...normalizeJerseyDetails(
-                                              item.jerseyDetails
-                                            ),
-                                            enabled: !jd.enabled,
-                                          },
-                                        }
-                                      : item
+                            <div className="space-y-2">
+                              <button
+                                type="button"
+                                disabled={jd.customJersey}
+                                onClick={() =>
+                                  setItems((prev) =>
+                                    prev.map((item) =>
+                                      item.id === row.id
+                                        ? {
+                                            ...item,
+                                            jerseyDetails: {
+                                              ...normalizeJerseyDetails(
+                                                item.jerseyDetails
+                                              ),
+                                              enabled: !jd.enabled,
+                                            },
+                                          }
+                                        : item
+                                    )
                                   )
-                                )
-                              }
-                              className="h-9 w-full rounded-lg border border-indigo-200 bg-indigo-50 px-3 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
-                            >
-                              {jd.enabled
-                                ? "Hide Jersey Size Breakdown"
-                                : "Show Jersey Size Breakdown"}
-                            </button>
+                                }
+                                className="h-9 w-full rounded-lg border border-indigo-200 bg-indigo-50 px-3 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-70"
+                              >
+                                {jd.customJersey
+                                  ? "Custom Jersey Enabled"
+                                  : jd.enabled
+                                    ? "Hide Jersey Details"
+                                    : "Show Jersey Details"}
+                              </button>
+                              <label className="flex h-9 cursor-pointer items-center justify-center gap-2 rounded-lg border border-indigo-200 bg-white px-3 text-xs font-semibold text-indigo-900">
+                                <input
+                                  type="checkbox"
+                                  checked={jd.customJersey}
+                                  onChange={(e) =>
+                                    handleToggleCustomJersey(
+                                      row.id,
+                                      e.target.checked
+                                    )
+                                  }
+                                  className="h-4 w-4 accent-indigo-600"
+                                />
+                                <span>Custom Jersey</span>
+                              </label>
+                            </div>
                           </div>
                         </div>
 
@@ -3359,6 +4667,111 @@ export default function OrdersProductionPage() {
                               <div className="mb-1.5 text-[10px] font-bold tracking-wider text-slate-500 uppercase">
                                 CUSTOMIZATION
                               </div>
+
+                              {jd.customJersey && (
+                                <div className="mb-3 space-y-2 rounded-lg border border-indigo-200 bg-indigo-50/50 p-3">
+                                  <div className="text-[11px] font-medium text-slate-600">
+                                    Add one row for each customized jersey.
+                                  </div>
+                                  {jd.customJerseyEntries.map(
+                                    (entry, index) => (
+                                      <div
+                                        key={entry.id}
+                                        className="rounded-lg border border-slate-200 bg-white p-2.5"
+                                      >
+                                        <div className="mb-2 flex items-center justify-between">
+                                          <span className="text-[11px] font-semibold text-slate-600">
+                                            Jersey entry {index + 1}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleRemoveCustomJerseyEntry(
+                                                row.id,
+                                                entry.id
+                                              )
+                                            }
+                                            aria-label={`Remove jersey entry ${index + 1}`}
+                                            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-rose-600 hover:bg-rose-50"
+                                          >
+                                            <X className="h-4 w-4" />
+                                          </button>
+                                        </div>
+                                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                                          <div>
+                                            <label className={fieldLabelCls}>
+                                              Jersey Name
+                                            </label>
+                                            <input
+                                              type="text"
+                                              value={entry.jerseyName}
+                                              onChange={(e) =>
+                                                handleUpdateCustomJerseyEntry(
+                                                  row.id,
+                                                  entry.id,
+                                                  "jerseyName",
+                                                  e.target.value
+                                                )
+                                              }
+                                              placeholder="Name on jersey"
+                                              className={inputCls}
+                                            />
+                                          </div>
+                                          <div>
+                                            <label className={fieldLabelCls}>
+                                              Jersey Number
+                                            </label>
+                                            <input
+                                              type="text"
+                                              value={entry.jerseyNumber}
+                                              onChange={(e) =>
+                                                handleUpdateCustomJerseyEntry(
+                                                  row.id,
+                                                  entry.id,
+                                                  "jerseyNumber",
+                                                  e.target.value
+                                                )
+                                              }
+                                              placeholder="e.g. 10"
+                                              className={inputCls}
+                                            />
+                                          </div>
+                                          <div>
+                                            <label className={fieldLabelCls}>
+                                              Size
+                                            </label>
+                                            <input
+                                              type="text"
+                                              value={entry.size}
+                                              onChange={(e) =>
+                                                handleUpdateCustomJerseyEntry(
+                                                  row.id,
+                                                  entry.id,
+                                                  "size",
+                                                  e.target.value
+                                                )
+                                              }
+                                              placeholder="e.g. M, XL, 2XL"
+                                              className={inputCls}
+                                            />
+                                          </div>
+                                        </div>
+                                      </div>
+                                    )
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleAddCustomJerseyEntry(row.id)
+                                    }
+                                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-indigo-300 bg-white px-3 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+                                  >
+                                    <Plus className="h-3.5 w-3.5" />
+                                    Add
+                                  </button>
+                                </div>
+                              )}
+
                               <div className="grid grid-cols-3 gap-2 sm:max-w-md">
                                 <button
                                   type="button"

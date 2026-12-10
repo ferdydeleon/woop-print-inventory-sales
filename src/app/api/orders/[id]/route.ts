@@ -3,6 +3,19 @@ import { NextRequest, NextResponse } from "next/server";
 import type { ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { db } from "@/lib/db";
 import { getSessionUser, logAuditTrail } from "@/lib/audit";
+import {
+  hydratePlayerLayoutFromCustomJerseyEntries,
+  normalizeCustomJerseyEntries,
+  customJerseyEntriesFromPlayerLayout,
+} from "@/lib/custom-jersey";
+import { normalizePlayerLayout } from "@/lib/player-layout";
+
+const MAX_ARTWORK_IMAGE_BYTES = 500 * 1024;
+const MAX_ARTWORK_REQUEST_BYTES = 700 * 1024;
+const MAX_ARTWORK_BASE64_LENGTH =
+  4 * Math.ceil(MAX_ARTWORK_IMAGE_BYTES / 3);
+const ARTWORK_DATA_URL_REGEX =
+  /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/;
 
 interface OrderDetailRow extends RowDataPacket {
   id: string;
@@ -98,6 +111,30 @@ function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+function isValidArtworkImageDataUrl(value: string): boolean {
+  if (value.length > MAX_ARTWORK_BASE64_LENGTH + 24) return false;
+  const match = ARTWORK_DATA_URL_REGEX.exec(value);
+  if (!match) return false;
+
+  const decodedImage = Buffer.from(match[2], "base64");
+  const hasValidSignature =
+    (match[1] === "png" &&
+      decodedImage
+        .subarray(0, 8)
+        .equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) ||
+    (match[1] === "jpeg" &&
+      decodedImage.subarray(0, 3).equals(Buffer.from([255, 216, 255]))) ||
+    (match[1] === "webp" &&
+      decodedImage.toString("ascii", 0, 4) === "RIFF" &&
+      decodedImage.toString("ascii", 8, 12) === "WEBP");
+
+  return (
+    decodedImage.length <= MAX_ARTWORK_IMAGE_BYTES &&
+    decodedImage.toString("base64") === match[2] &&
+    hasValidSignature
+  );
 }
 
 function formatSizesDisplay(sizeBreakdownRaw: string | null | undefined): string {
@@ -274,6 +311,17 @@ async function buildOrderPayload(orderId: string) {
     items: items.map((i) => {
       const specs = parseJsonSafe<Record<string, unknown>>(i.specs_json, {});
       const player = parseJsonSafe<Record<string, unknown>>(i.player_list_json, {});
+      const customJerseyEntries = normalizeCustomJerseyEntries(
+        player.customJerseyEntries
+      );
+      const storedPlayerLayout = normalizePlayerLayout(player.masterlist);
+      const playerLayout =
+        storedPlayerLayout || customJerseyEntries.length > 0
+          ? hydratePlayerLayoutFromCustomJerseyEntries(
+              storedPlayerLayout,
+              customJerseyEntries
+            )
+          : undefined;
       const artworkImage = extractImageUrl(i.artwork_files_json, o.design_link);
       return {
         id: String(i.id),
@@ -288,6 +336,9 @@ async function buildOrderPayload(orderId: string) {
           typeof specs.customization === "string" ? specs.customization : "",
         playerList:
           typeof player.summary === "string" ? player.summary : "",
+        customJersey: player.customJersey === true,
+        customJerseyEntries,
+        playerLayout,
         artworkImage,
         qty: Number(i.qty),
         rate: Number(i.rate),
@@ -359,6 +410,14 @@ export async function PATCH(
 ) {
   try {
     const { id } = await context.params;
+    const contentLength = Number(req.headers.get("content-length") || 0);
+    if (contentLength > MAX_ARTWORK_REQUEST_BYTES) {
+      return NextResponse.json(
+        { error: "Masyadong malaki ang request. Hanggang 500 KB lang ang image." },
+        { status: 413 }
+      );
+    }
+
     const body = await req.json();
     const action = String(body?.action ?? "").trim();
 
@@ -386,7 +445,70 @@ export async function PATCH(
 
     let responseMessage = "Order updated successfully.";
 
-    if (action === "update_job") {
+    if (action === "save_artwork") {
+      const orderItemId = String(body?.orderItemId ?? "").trim();
+      const artworkImage = String(body?.artworkImage ?? "").trim();
+
+      if (!orderItemId) {
+        return NextResponse.json(
+          { error: "Hindi makita ang order item para sa image." },
+          { status: 400 }
+        );
+      }
+
+      if (artworkImage && !isValidArtworkImageDataUrl(artworkImage)) {
+        return NextResponse.json(
+          {
+            error:
+              "Pumili ng valid na PNG, JPG, o WEBP image na hindi lalagpas sa 500 KB.",
+          },
+          { status: 400 }
+        );
+      }
+
+      const [itemRows] = await db.query<RowDataPacket[]>(
+        `SELECT id FROM order_items WHERE id = ? AND order_id = ? LIMIT 1`,
+        [orderItemId, id]
+      );
+      if (itemRows.length === 0) {
+        return NextResponse.json(
+          { error: "Hindi makita ang order item para sa image." },
+          { status: 404 }
+        );
+      }
+
+      await db.query(
+        `UPDATE order_items
+         SET artwork_files_json = ?
+         WHERE id = ? AND order_id = ?`,
+        [
+          artworkImage ? JSON.stringify({ imageDataUrl: artworkImage }) : null,
+          orderItemId,
+          id,
+        ]
+      );
+
+      responseMessage = artworkImage
+        ? `Na-upload at na-save na ang design image para sa ${current.order_no}.`
+        : `Na-remove na ang design image para sa ${current.order_no}.`;
+
+      await appendOrderActivity(
+        id,
+        artworkImage ? "Artwork Image Uploaded" : "Artwork Image Removed",
+        artworkImage
+          ? `Design image saved for order item ${orderItemId}.`
+          : `Design image removed for order item ${orderItemId}.`,
+        actor
+      );
+
+      await logAuditTrail({
+        user: actor,
+        action: artworkImage ? "Uploaded Artwork Image" : "Removed Artwork Image",
+        module: "Orders & Production",
+        orderOrRecord: `${current.order_no} - ${current.customer_name}`,
+        details: `Order item: ${orderItemId}`,
+      });
+    } else if (action === "update_job") {
       const jobId = String(body?.jobId ?? "").trim();
       const orderItemId = String(body?.orderItemId ?? "").trim();
       const nextStatus = String(body?.productionStatus ?? "Pending").trim();
@@ -399,6 +521,76 @@ export async function PATCH(
       const qcColorOk = body?.qcColorOk ? 1 : 0;
       const qcPrintOk = body?.qcPrintOk ? 1 : 0;
       const qcFinishOk = body?.qcFinishOk ? 1 : 0;
+      const hasPlayerLayout = body?.playerLayout !== undefined;
+      const playerLayout = hasPlayerLayout
+        ? normalizePlayerLayout(body.playerLayout)
+        : null;
+
+      if (artworkImage && !isValidArtworkImageDataUrl(artworkImage)) {
+        return NextResponse.json(
+          {
+            error:
+              "Pumili ng valid na PNG, JPG, o WEBP image na hindi lalagpas sa 500 KB.",
+          },
+          { status: 400 }
+        );
+      }
+
+      if (hasPlayerLayout && !playerLayout) {
+        return NextResponse.json(
+          { error: "Hindi valid ang Player Layout Masterlist data." },
+          { status: 400 }
+        );
+      }
+
+      if (hasPlayerLayout && !orderItemId) {
+        return NextResponse.json(
+          { error: "Hindi makita ang order item para sa Player Layout Masterlist." },
+          { status: 400 }
+        );
+      }
+
+      if (playerLayout) {
+        const [itemRows] = await db.query<RowDataPacket[]>(
+          `SELECT player_list_json
+           FROM order_items
+           WHERE id = ? AND order_id = ?
+           LIMIT 1`,
+          [orderItemId, id]
+        );
+        if (itemRows.length === 0) {
+          return NextResponse.json(
+            { error: "Hindi makita ang order item para sa Player Layout Masterlist." },
+            { status: 404 }
+          );
+        }
+
+        const previousPlayerData = parseJsonSafe<Record<string, unknown>>(
+          itemRows[0].player_list_json,
+          {}
+        );
+        const nextPlayerData: Record<string, unknown> = {
+          ...previousPlayerData,
+          masterlist: playerLayout,
+        };
+        if (previousPlayerData.customJersey === true) {
+          nextPlayerData.customJerseyEntries =
+            customJerseyEntriesFromPlayerLayout(
+              playerLayout,
+              previousPlayerData.customJerseyEntries
+            );
+        }
+        await db.query(
+          `UPDATE order_items
+           SET player_list_json = ?
+           WHERE id = ? AND order_id = ?`,
+          [
+            JSON.stringify(nextPlayerData),
+            orderItemId,
+            id,
+          ]
+        );
+      }
 
       if (jobId) {
         await db.query(
@@ -473,7 +665,9 @@ export async function PATCH(
         details: `Job: ${jobId}, Status: ${nextStatus}`,
       });
 
-      responseMessage = `Na-save na ang Job Card (${nextStatus}) para sa ${current.order_no}.`;
+      responseMessage = hasPlayerLayout
+        ? `Na-save na ang Job Card at Player Layout Masterlist (${nextStatus}) para sa ${current.order_no}.`
+        : `Na-save na ang Job Card (${nextStatus}) para sa ${current.order_no}.`;
     } else if (action === "add_payment") {
       const amount = Number(body?.amount ?? 0);
       const paymentDate = String(body?.paymentDate ?? "").trim();

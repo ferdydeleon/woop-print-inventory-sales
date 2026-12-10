@@ -138,8 +138,8 @@ export default function WoopShell({ children }: WoopShellProps) {
       {/* Main Content Area */}
       <div className="flex min-h-screen flex-col lg:pl-68">
         {/* Top Header Bar */}
-        <header className="sticky top-0 z-20 flex h-16 items-center justify-between border-b border-slate-200 bg-white/95 px-4 backdrop-blur-xs sm:px-6">
-          <div className="flex items-center gap-3">
+        <header className="sticky top-0 z-20 flex min-h-16 items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-3 py-2 backdrop-blur-xs sm:gap-3 sm:px-5 lg:px-7">
+          <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
@@ -149,24 +149,24 @@ export default function WoopShell({ children }: WoopShellProps) {
               <Menu className="h-5 w-5" />
             </button>
 
-            <div>
-              <h1 className="text-sm font-bold tracking-tight text-slate-900 sm:text-base">
+            <div className="min-w-0">
+              <h1 className="truncate text-sm font-bold tracking-tight text-slate-900 sm:text-base">
                 WOOP PRINTING SHOP
               </h1>
-              <p className="hidden text-xs text-slate-500 sm:block">
+              <p className="hidden truncate text-xs text-slate-500 sm:block">
                 Operations, Inventory &amp; Sales Management
               </p>
             </div>
           </div>
 
           {/* Search & Quick Actions */}
-          <div className="flex items-center gap-2.5 sm:gap-3">
-            <div className="relative hidden md:block">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
+            <div className="relative hidden xl:block">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <input
                 type="text"
                 placeholder="Search job order, client, stock..."
-                className="w-64 rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-9 text-sm text-slate-800 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none"
+                className="w-56 rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-9 text-sm text-slate-800 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none 2xl:w-64"
               />
             </div>
 
@@ -179,11 +179,11 @@ export default function WoopShell({ children }: WoopShellProps) {
               <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-rose-500" />
             </button>
 
-            <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5">
+            <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-2 py-1.5 sm:px-2.5">
               <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-600 text-xs font-bold text-white">
                 WP
               </div>
-              <div className="hidden text-left sm:block">
+              <div className="hidden max-w-28 text-left sm:block">
                 <p className="text-xs font-semibold leading-none text-slate-800">Admin User</p>
                 <p className="mt-0.5 text-[10px] text-slate-500">WOOP Shop</p>
               </div>
