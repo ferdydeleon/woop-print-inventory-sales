@@ -7,10 +7,10 @@ const globalForDb = globalThis as unknown as {
 export const db =
   globalForDb.mysqlPool ??
   mysql.createPool({
-    host: process.env.MYSQL_HOST || "gateway01.ap-southeast-1.prod.aws.tidbcloud.com",
-    port: Number(process.env.MYSQL_PORT || 4000),
+    host: process.env.MYSQL_HOST || "localhost",
+    port: Number(process.env.MYSQL_PORT || 3306),
     user: process.env.MYSQL_USER || "root",
-    password: process.env.MYSQL_PASSWORD || "7pgxKIvtg40ACegB!",
+    password: process.env.MYSQL_PASSWORD || "BagoKongPassword123!",
     database: process.env.MYSQL_DATABASE || "woop_print_db",
     waitForConnections: true,
     connectionLimit: 10,
