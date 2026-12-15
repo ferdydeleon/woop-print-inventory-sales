@@ -15,6 +15,8 @@ import {
   Check,
   Layers,
   Sparkles,
+  Pencil,
+  Trash2,
 } from "lucide-react";
 
 type TopDeptFilter = "ALL" | "SUBLIMATION" | "TARP_STICKERS";
@@ -38,9 +40,29 @@ interface SupplierRecord {
   department: SupplierDepartment;
   materials: string;
   pricing: string;
+  materialsSupplied: string;
+  pricingNotes: string;
   linkedCount: number;
   priceBreakdown: LinkedPriceDetail[];
   notes?: string;
+}
+
+interface MaterialSupplier {
+  id: string;
+  supplierId: string;
+  supplierName: string;
+  unitPrice: number;
+  uom: string;
+  notes: string;
+}
+
+interface InventoryMaterial {
+  id: string;
+  name: string;
+  code: string;
+  department: string;
+  unit: string;
+  suppliers: MaterialSupplier[];
 }
 
 interface AuditTrailEntry {
@@ -154,6 +176,20 @@ export default function SupplierContactsPage() {
     useState<SupplierRecord | null>(null);
   const [copiedContact, setCopiedContact] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [inventoryMaterials, setInventoryMaterials] = useState<InventoryMaterial[]>([]);
+  const [materialsLoading, setMaterialsLoading] = useState(false);
+  const [materialsError, setMaterialsError] = useState<string | null>(null);
+  const [editingMaterial, setEditingMaterial] = useState<{
+    materialId: string;
+    linkId: string | null;
+  } | null>(null);
+  const [materialPrice, setMaterialPrice] = useState("");
+  const [materialUnit, setMaterialUnit] = useState("");
+  const [materialNotes, setMaterialNotes] = useState("");
+  const [savingMaterial, setSavingMaterial] = useState(false);
+  const [comparisonMaterialId, setComparisonMaterialId] = useState<string | null>(null);
 
   const [showAuditModal, setShowAuditModal] = useState(false);
   const [auditLogs, setAuditLogs] = useState<AuditTrailEntry[]>([]);
@@ -213,6 +249,113 @@ export default function SupplierContactsPage() {
       setIsLoadingAudit(false);
     }
   }, []);
+
+  const loadInventoryMaterials = useCallback(async () => {
+    setMaterialsLoading(true);
+    setMaterialsError(null);
+    try {
+      const res = await fetch("/api/materials", { cache: "no-store" });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to load materials.");
+      }
+      if (!Array.isArray(data.materials)) {
+        throw new Error("The server returned an invalid materials list.");
+      }
+      setInventoryMaterials(data.materials);
+    } catch (error: unknown) {
+      setMaterialsError(
+        error instanceof Error ? error.message : "Failed to load materials."
+      );
+    } finally {
+      setMaterialsLoading(false);
+    }
+  }, []);
+
+  const openSupplierProfile = (supplier: SupplierRecord) => {
+    setSelectedProfile(supplier);
+    setCopiedContact(false);
+    setInventoryMaterials([]);
+    setEditingMaterial(null);
+    setComparisonMaterialId(null);
+    void loadInventoryMaterials();
+  };
+
+  const openMaterialForm = (material?: InventoryMaterial, link?: MaterialSupplier) => {
+    setEditingMaterial({ materialId: material?.id || "", linkId: link?.id || null });
+    setMaterialPrice(link ? String(link.unitPrice) : "");
+    setMaterialUnit(link?.uom || material?.unit || "");
+    setMaterialNotes(link?.notes || "");
+    setMaterialsError(null);
+  };
+
+  const saveSupplierMaterial = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProfile || !editingMaterial) return;
+    const price = Number(materialPrice);
+    if (!editingMaterial.materialId || !materialUnit.trim() || !materialPrice.trim() || !Number.isFinite(price) || price < 0) {
+      setMaterialsError("Select a material and enter a valid price and unit.");
+      return;
+    }
+    if (
+      !editingMaterial.linkId &&
+      inventoryMaterials.find((material) => material.id === editingMaterial.materialId)
+        ?.suppliers.some((supplier) => supplier.supplierId === selectedProfile.id)
+    ) {
+      setMaterialsError("This material is already linked. Use Edit to change its price.");
+      return;
+    }
+    setSavingMaterial(true);
+    setMaterialsError(null);
+    try {
+      const res = await fetch(
+        `/api/materials/${encodeURIComponent(editingMaterial.materialId)}/suppliers`,
+        {
+          method: editingMaterial.linkId ? "PATCH" : "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            supplierId: selectedProfile.id,
+            linkId: editingMaterial.linkId,
+            unitPrice: price,
+            uom: materialUnit.trim(),
+            notes: materialNotes.trim(),
+          }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to save material pricing.");
+      setEditingMaterial(null);
+      await loadInventoryMaterials();
+    } catch (error: unknown) {
+      setMaterialsError(
+        error instanceof Error ? error.message : "Failed to save material pricing."
+      );
+    } finally {
+      setSavingMaterial(false);
+    }
+  };
+
+  const removeSupplierMaterial = async (material: InventoryMaterial, link: MaterialSupplier) => {
+    if (!window.confirm(`Remove ${material.name} from this supplier?`)) return;
+    setSavingMaterial(true);
+    setMaterialsError(null);
+    try {
+      const res = await fetch(
+        `/api/materials/${encodeURIComponent(material.id)}/suppliers?linkId=${encodeURIComponent(link.id)}`,
+        { method: "DELETE" }
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to remove the material.");
+      setComparisonMaterialId(null);
+      await loadInventoryMaterials();
+    } catch (error: unknown) {
+      setMaterialsError(
+        error instanceof Error ? error.message : "Failed to remove the material."
+      );
+    } finally {
+      setSavingMaterial(false);
+    }
+  };
 
   useEffect(() => {
     loadSuppliers();
@@ -324,6 +467,7 @@ export default function SupplierContactsPage() {
   }, [suppliers, topDept, appliedSearch, appliedDropdownDept, appliedSort]);
 
   const resetAddForm = () => {
+    setEditingId(null);
     setSupplierName("");
     setContactInfo("");
     setDepartment("Shared / Both Departments");
@@ -332,20 +476,41 @@ export default function SupplierContactsPage() {
     setSubmitError(null);
   };
 
+  const openEditForm = (supplier: SupplierRecord) => {
+    setEditingId(supplier.id);
+    setSupplierName(supplier.supplier);
+    setContactInfo(supplier.contact);
+    setDepartment(
+      supplier.department === "Shared / Both"
+        ? "Shared / Both Departments"
+        : supplier.department
+    );
+    setMaterialsSupplied(supplier.materialsSupplied);
+    setPricingNotes(supplier.pricingNotes);
+    setSubmitError(null);
+    setSuccessMessage(null);
+    setSelectedProfile(null);
+    setShowAddModal(true);
+  };
+
   const handleAddSupplierSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!supplierName.trim() || !contactInfo.trim()) return;
+    if (!supplierName.trim() || !contactInfo.trim()) {
+      setSubmitError("Supplier name and contact information are required.");
+      return;
+    }
 
     setIsSubmitting(true);
     setSubmitError(null);
 
     try {
       const res = await fetch("/api/suppliers", {
-        method: "POST",
+        method: editingId ? "PATCH" : "POST",
         headers: {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
+          ...(editingId ? { id: editingId } : {}),
           supplierName: supplierName.trim(),
           contactInfo: contactInfo.trim(),
           department,
@@ -357,7 +522,7 @@ export default function SupplierContactsPage() {
       const data = await res.json().catch(() => null);
       if (!res.ok) {
         setSubmitError(
-          `${data?.error || "Hindi na-save ang supplier."} (HTTP ${res.status})`
+          `${data?.error || "Failed to save supplier."} (HTTP ${res.status})`
         );
         return;
       }
@@ -372,10 +537,13 @@ export default function SupplierContactsPage() {
         await loadAuditTrails();
       }
 
+      setSuccessMessage(
+        editingId ? "Supplier contact updated." : "Supplier contact added."
+      );
       resetAddForm();
       setShowAddModal(false);
     } catch {
-      setSubmitError("Network error habang sine-save ang supplier.");
+      setSubmitError("Network error while saving the supplier.");
     } finally {
       setIsSubmitting(false);
     }
@@ -468,6 +636,7 @@ export default function SupplierContactsPage() {
               type="button"
               onClick={() => {
                 resetAddForm();
+                setSuccessMessage(null);
                 setShowAddModal(true);
               }}
               className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-blue-700 active:scale-[0.99]"
@@ -525,6 +694,11 @@ export default function SupplierContactsPage() {
       </div>
 
       {/* Search / Department / Sort Filter Card */}
+      {successMessage && (
+        <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-semibold text-emerald-800">
+          {successMessage}
+        </div>
+      )}
       <form
         onSubmit={handleApplyFilters}
         className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-xs"
@@ -699,14 +873,20 @@ export default function SupplierContactsPage() {
                       <td className="py-3.5 pr-3 pl-4 text-right whitespace-nowrap">
                         <button
                           type="button"
-                          onClick={() => {
-                            setCopiedContact(false);
-                            setSelectedProfile(sup);
-                          }}
+                          onClick={() => openSupplierProfile(sup)}
                           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 shadow-2xs transition hover:border-blue-200 hover:bg-blue-50/60 hover:text-blue-700"
                         >
                           <UserSquare2 className="h-3.5 w-3.5 text-blue-600" />
                           <span>Profile</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openEditForm(sup)}
+                          aria-label={`Edit ${sup.supplier}`}
+                          className="ml-1 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 shadow-2xs transition hover:border-blue-200 hover:bg-blue-50/60 hover:text-blue-700"
+                        >
+                          <Pencil className="h-3.5 w-3.5 text-blue-600" />
+                          <span>Edit</span>
                         </button>
                       </td>
                     </tr>
@@ -730,32 +910,29 @@ export default function SupplierContactsPage() {
       {/* Supplier Profile Modal */}
       {selectedProfile && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-2xs">
-          <div className="flex max-h-[90vh] w-full max-w-2xl flex-col rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
-            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-4">
-              <div>
-                <h3 className="text-base font-bold text-slate-900 sm:text-lg">
-                  {selectedProfile.supplier}
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Supplier profile, materials supplied &amp; pricing notes
-                </p>
-              </div>
+          <div role="dialog" aria-modal="true" aria-labelledby="supplier-profile-title" className="flex max-h-[90vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-sky-200 bg-white shadow-xl">
+            <div className="flex items-center justify-between gap-3 border-b border-sky-100 px-6 py-5">
+              <h3 id="supplier-profile-title" className="text-lg font-bold text-sky-800 sm:text-xl">
+                Supplier Profile — {selectedProfile.supplier}
+              </h3>
               <button
                 type="button"
                 onClick={() => setSelectedProfile(null)}
-                className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+                aria-label="Close supplier profile"
+                className="rounded-lg p-1.5 text-sky-700 transition hover:bg-sky-50"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="mt-4 flex-1 space-y-4 overflow-y-auto pr-1 text-sm">
-              <div className="grid grid-cols-1 gap-4 rounded-xl border border-slate-200/80 bg-slate-50/80 p-4 text-xs sm:grid-cols-2">
-                <div>
-                  <span className="text-slate-500">Contact Information</span>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                    <p className="flex items-center gap-1 font-mono font-bold text-slate-900">
-                      <Phone className="h-3.5 w-3.5 text-blue-600" />
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-5 text-sm text-sky-900">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="rounded-xl border-2 border-sky-200 bg-white p-5 shadow-sm">
+                  <p className="text-xs font-bold tracking-widest text-sky-400 uppercase">Supplier</p>
+                  <p className="mt-2 text-lg font-bold text-sky-800">{selectedProfile.supplier}</p>
+                  <div className="mt-1 flex flex-wrap items-center gap-2">
+                    <p className="flex items-center gap-1 text-sky-700">
+                      <Phone className="h-3.5 w-3.5" />
                       {selectedProfile.contact}
                     </p>
                     <button
@@ -777,68 +954,142 @@ export default function SupplierContactsPage() {
                     </button>
                   </div>
                 </div>
-
-                <div>
-                  <span className="text-slate-500">Department</span>
-                  <p className="mt-1.5 flex items-center gap-1.5 font-semibold text-slate-900">
-                    <Tag className="h-3.5 w-3.5 text-indigo-600" />
-                    <span
-                      className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${getDeptBadgeStyle(
-                        selectedProfile.department
-                      )}`}
-                    >
-                      {selectedProfile.department}
-                    </span>
+                <div className="rounded-xl border-2 border-sky-200 bg-white p-5 shadow-sm">
+                  <p className="text-xs font-bold tracking-widest text-sky-400 uppercase">Linked Materials</p>
+                  <p className="mt-2 text-3xl font-bold text-sky-800">
+                    {materialsLoading || (!editingMaterial && materialsError) ? "—" : inventoryMaterials.filter((material) => material.suppliers.some((supplier) => supplier.supplierId === selectedProfile.id)).length}
                   </p>
+                  <p className="mt-2 text-sky-700">{selectedProfile.department}</p>
                 </div>
               </div>
 
-              <div>
-                <p className="text-xs font-semibold text-slate-600">
-                  Materials Supplied &amp; Pricing Reference
-                </p>
-                <div className="mt-2 divide-y divide-slate-100 rounded-xl border border-slate-200">
-                  {selectedProfile.priceBreakdown.map((row, idx) => (
-                    <div
-                      key={idx}
-                      className="flex items-center justify-between gap-3 px-4 py-3 text-xs"
-                    >
-                      <span className="font-medium text-slate-800">
-                        {row.material}
-                      </span>
-                      <span className="shrink-0 rounded-full bg-emerald-50 px-3 py-0.5 font-bold text-emerald-800 ring-1 ring-emerald-200">
-                        {row.priceLabel}
-                      </span>
-                    </div>
-                  ))}
+              <div className="text-sm text-sky-800">
+                <p><strong>Original material notes:</strong> {selectedProfile.materialsSupplied || "—"}</p>
+                <p><strong>General pricing notes:</strong> {selectedProfile.pricingNotes || "—"}</p>
+              </div>
+              {selectedProfile.priceBreakdown.length > 0 && (
+                <details className="text-xs text-sky-800">
+                  <summary className="cursor-pointer font-semibold">Pricing references</summary>
+                  <ul className="mt-2 space-y-1">
+                    {selectedProfile.priceBreakdown.map((row, index) => (
+                      <li key={index}>{row.material}: {row.priceLabel}</li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+              <div className="flex flex-wrap gap-2">
+                <button type="button" onClick={() => openMaterialForm()} disabled={materialsLoading || Boolean(materialsError)} className="rounded-full bg-sky-500 px-4 py-2 text-xs font-bold text-white hover:bg-sky-600 disabled:opacity-50">
+                  + Add Material
+                </button>
+                <button type="button" onClick={() => openEditForm(selectedProfile)} className="rounded-full border-2 border-sky-200 px-4 py-2 text-xs font-bold text-sky-700 hover:bg-sky-50">
+                  Edit Supplier
+                </button>
+              </div>
+              {materialsError && (
+                <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                  {materialsError}{" "}
+                  {!editingMaterial && <button type="button" onClick={() => void loadInventoryMaterials()} className="font-semibold underline">Retry</button>}
                 </div>
+              )}
+              {editingMaterial && (
+                <form onSubmit={saveSupplierMaterial} className="space-y-3 rounded-xl border border-sky-200 bg-sky-50 p-4">
+                  <h4 className="font-bold text-sky-900">{editingMaterial.linkId ? "Edit Material Pricing" : "Add Material"}</h4>
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    <label className="text-xs font-semibold">Material
+                      <select required disabled={Boolean(editingMaterial.linkId)} value={editingMaterial.materialId} onChange={(e) => {
+                        const material = inventoryMaterials.find((item) => item.id === e.target.value);
+                        setEditingMaterial({ ...editingMaterial, materialId: e.target.value });
+                        setMaterialUnit(material?.unit || "");
+                      }} className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm disabled:bg-slate-100">
+                        <option value="">Select a material</option>
+                        {inventoryMaterials.filter((material) => material.id === editingMaterial.materialId || !material.suppliers.some((supplier) => supplier.supplierId === selectedProfile.id)).map((material) => (
+                          <option key={material.id} value={material.id}>{material.name} ({material.code})</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="text-xs font-semibold">Unit
+                      <input required value={materialUnit} onChange={(e) => setMaterialUnit(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm" />
+                    </label>
+                    <label className="text-xs font-semibold">Price
+                      <input required type="number" min="0" step="0.01" value={materialPrice} onChange={(e) => setMaterialPrice(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm" />
+                    </label>
+                    <label className="text-xs font-semibold">Pricing Notes
+                      <input value={materialNotes} onChange={(e) => setMaterialNotes(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm" />
+                    </label>
+                  </div>
+                  <div className="flex gap-2">
+                    <button disabled={savingMaterial} type="submit" className="rounded-lg bg-sky-600 px-4 py-2 text-xs font-bold text-white disabled:opacity-50">{savingMaterial ? "Saving..." : "Save Material"}</button>
+                    <button disabled={savingMaterial} type="button" onClick={() => { setEditingMaterial(null); setMaterialsError(null); }} className="rounded-lg border border-sky-200 bg-white px-4 py-2 text-xs font-bold text-sky-700">Cancel</button>
+                  </div>
+                </form>
+              )}
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[840px] text-left text-xs">
+                  <thead className="border-b-2 border-sky-200 text-[11px] font-bold tracking-wider text-sky-400 uppercase">
+                    <tr><th className="px-3 py-3">Material</th><th className="px-3 py-3">Department</th><th className="px-3 py-3">UOM</th><th className="px-3 py-3 text-right">Price</th><th className="px-3 py-3">Pricing Notes</th><th className="px-3 py-3">Compare</th><th className="px-3 py-3">Actions</th></tr>
+                  </thead>
+                  <tbody className="divide-y divide-sky-100">
+                    {materialsLoading ? (
+                      <tr><td colSpan={7} className="p-5 text-center text-slate-500">Loading materials...</td></tr>
+                    ) : inventoryMaterials.filter((material) => material.suppliers.some((supplier) => supplier.supplierId === selectedProfile.id)).length === 0 ? (
+                      <tr><td colSpan={7} className="p-5 text-center text-slate-500">{materialsError ? "Unable to load linked materials." : "No linked materials yet."}</td></tr>
+                    ) : inventoryMaterials.flatMap((material) =>
+                      material.suppliers.filter((supplier) => supplier.supplierId === selectedProfile.id).map((link) => (
+                        <React.Fragment key={link.id}>
+                          <tr>
+                            <td className="px-3 py-3"><strong>{material.name}</strong><div className="mt-1 text-sky-600">{material.code}</div></td>
+                            <td className="px-3 py-3">{material.department}</td>
+                            <td className="px-3 py-3">{link.uom}</td>
+                            <td className="px-3 py-3 text-right font-semibold">₱{Number(link.unitPrice).toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                            <td className="px-3 py-3">{link.notes || "—"}</td>
+                            <td className="px-3 py-3"><button type="button" onClick={() => setComparisonMaterialId(comparisonMaterialId === material.id ? null : material.id)} className="rounded-full border-2 border-sky-200 px-3 py-1.5 font-bold text-sky-700 hover:bg-sky-50">{material.suppliers.length} supplier(s)</button></td>
+                            <td className="whitespace-nowrap px-3 py-3">
+                              <button type="button" disabled={savingMaterial} onClick={() => openMaterialForm(material, link)} aria-label={`Edit ${material.name} pricing`} className="rounded-lg border border-sky-200 p-2 text-sky-700 hover:bg-sky-50"><Pencil className="h-4 w-4" /></button>{" "}
+                              <button type="button" disabled={savingMaterial} onClick={() => void removeSupplierMaterial(material, link)} aria-label={`Remove ${material.name} from supplier`} className="rounded-lg border border-sky-200 p-2 text-sky-700 hover:bg-sky-50"><Trash2 className="h-4 w-4" /></button>
+                            </td>
+                          </tr>
+                          {comparisonMaterialId === material.id && (
+                            <tr><td colSpan={7} className="bg-sky-50 px-4 py-3">
+                              <strong>Supplier price comparison</strong>
+                              <ul className="mt-2 space-y-1">
+                                {material.suppliers.map((supplier) => <li key={supplier.id}>{supplier.supplierName}: ₱{Number(supplier.unitPrice).toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} / {supplier.uom}{supplier.notes ? ` — ${supplier.notes}` : ""}</li>)}
+                              </ul>
+                            </td></tr>
+                          )}
+                        </React.Fragment>
+                      ))
+                    )}
+                  </tbody>
+                </table>
               </div>
             </div>
 
-            <div className="mt-5 flex justify-end border-t border-slate-100 pt-3.5">
+            <div className="flex justify-end border-t border-sky-100 bg-sky-50 px-6 py-4">
               <button
                 type="button"
                 onClick={() => setSelectedProfile(null)}
-                className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800"
+                className="rounded-full border-2 border-sky-200 bg-white px-5 py-2 text-xs font-bold text-sky-700 transition hover:bg-sky-100"
               >
-                Close Profile
+                Close
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Add Supplier Contact Modal */}
+      {/* Supplier Contact Form Modal */}
       {showAddModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-2xs">
           <div className="flex max-h-[90vh] w-full max-w-2xl flex-col rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
             <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-4">
               <div>
                 <h3 className="text-lg font-bold text-slate-900">
-                  Add Supplier Contact
+                  {editingId ? "Edit Supplier Contact" : "Add Supplier Contact"}
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  Magdagdag ng supplier contact at awtomatikong malalagay sa audit trail.
+                  {editingId
+                    ? "Update supplier information and record the change in the audit trail."
+                    : "Add a supplier contact and record it in the audit trail."}
                 </p>
               </div>
               <button
@@ -957,7 +1208,11 @@ export default function SupplierContactsPage() {
                   disabled={isSubmitting}
                   className="rounded-xl bg-blue-600 px-5 py-2.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 sm:text-sm"
                 >
-                  {isSubmitting ? "Saving..." : "Save Supplier"}
+                  {isSubmitting
+                    ? "Saving..."
+                    : editingId
+                      ? "Save Changes"
+                      : "Save Supplier"}
                 </button>
               </div>
             </form>

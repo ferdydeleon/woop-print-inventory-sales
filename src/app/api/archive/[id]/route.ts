@@ -107,12 +107,27 @@ export async function POST(
     }
 
     if (log.source_table === "orders" && log.source_id) {
-      await conn.query<ResultSetHeader>(
+      let payload: Record<string, unknown> = {};
+      if (typeof log.payload_json === "string") {
+        payload = JSON.parse(log.payload_json);
+      } else if (log.payload_json) {
+        payload = log.payload_json;
+      }
+      const restoredStatus =
+        payload.previousOrderStatus === "Cancelled" ? "Cancelled" : "Active";
+      const [result] = await conn.query<ResultSetHeader>(
         `UPDATE orders
-         SET order_status = 'Active', archived_at = NULL
-         WHERE id = ?`,
-        [log.source_id]
+         SET order_status = ?, archived_at = NULL
+         WHERE id = ? AND order_status = 'Archived'`,
+        [restoredStatus, log.source_id]
       );
+      if (result.affectedRows !== 1) {
+        await conn.rollback();
+        return NextResponse.json(
+          { error: "The archived order no longer exists or has already been restored." },
+          { status: 409 }
+        );
+      }
     } else if (log.source_table === "orders" || /^ORD-/i.test(log.record_key)) {
       await conn.query<ResultSetHeader>(
         `UPDATE orders

@@ -57,6 +57,8 @@ function mapSupplierRow(row: RowDataPacket) {
     department: String(row.department || "Shared / Both Departments"),
     materials: materialsSupplied || "General Printing Supplies",
     pricing: pricingNotes || `${breakdown.length} note(s)`,
+    materialsSupplied,
+    pricingNotes,
     linkedCount: breakdown.length || 1,
     priceBreakdown: breakdown,
     notes: pricingNotes || undefined,
@@ -81,6 +83,98 @@ export async function GET() {
   }
 }
 
+export async function PATCH(req: NextRequest) {
+  try {
+    const body = await req.json();
+    const id = String(body?.id ?? "").trim();
+    const supplierName = String(body?.supplierName ?? "").trim();
+    const contactInfo = String(body?.contactInfo ?? "").trim();
+    const department =
+      String(body?.department ?? "Shared / Both Departments").trim() ||
+      "Shared / Both Departments";
+    const materialsSupplied = String(body?.materialsSupplied ?? "").trim();
+    const pricingNotes = String(body?.pricingNotes ?? "").trim();
+
+    if (!id || !supplierName || !contactInfo) {
+      return NextResponse.json(
+        { error: "Supplier ID, name, and contact information are required." },
+        { status: 400 }
+      );
+    }
+
+    const [existing] = await db.query<RowDataPacket[]>(
+      "SELECT materials_supplied, pricing_notes, price_breakdown FROM supplier_contacts WHERE id = ? LIMIT 1",
+      [id]
+    );
+    if (existing.length === 0) {
+      return NextResponse.json({ error: "Supplier not found." }, { status: 404 });
+    }
+
+    const previousMaterials = String(existing[0].materials_supplied ?? "");
+    const previousNotes = String(existing[0].pricing_notes ?? "");
+    const previousBreakdown = parsePriceBreakdown(
+      existing[0].price_breakdown,
+      previousMaterials,
+      previousNotes
+    );
+    const isGeneratedBreakdown =
+      (Array.isArray(existing[0].price_breakdown) &&
+        existing[0].price_breakdown.length === 0) ||
+      existing[0].price_breakdown === "[]" ||
+      (previousBreakdown.length === 1 &&
+        previousBreakdown[0].material ===
+          (previousMaterials || "General Printing Supplies") &&
+        previousBreakdown[0].priceLabel ===
+          (previousNotes || "Pricing reference added"));
+    const priceBreakdown = isGeneratedBreakdown
+      ? JSON.stringify(
+          materialsSupplied || pricingNotes
+            ? [{
+                material: materialsSupplied || "General Printing Supplies",
+                priceLabel: pricingNotes || "Pricing reference added",
+              }]
+            : []
+        )
+      : null;
+
+    await db.query(
+      `UPDATE supplier_contacts
+       SET supplier_name = ?, contact_info = ?, department = ?,
+           materials_supplied = ?, pricing_notes = ?,
+           price_breakdown = COALESCE(?, price_breakdown)
+       WHERE id = ?`,
+      [
+        supplierName,
+        contactInfo,
+        department,
+        materialsSupplied || null,
+        pricingNotes || null,
+        priceBreakdown,
+        id,
+      ]
+    );
+
+    const sessionUser = await getSessionUser();
+    await logAuditTrail({
+      user: sessionUser?.displayName || "admin",
+      action: "Updated supplier contact",
+      module: "Supplier Contacts",
+      orderOrRecord: supplierName,
+      details: `Contact: ${contactInfo} | Department: ${department} | Materials: ${
+        materialsSupplied || "N/A"
+      } | Pricing: ${pricingNotes || "N/A"}`,
+    });
+
+    return GET();
+  } catch (err) {
+    const e = err as { sqlMessage?: string; message?: string };
+    return NextResponse.json(
+      { error: e?.sqlMessage || e?.message || "Failed to update supplier." },
+      { status: 500 }
+    );
+  }
+}
+
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
@@ -97,7 +191,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           error:
-            "Supplier Name / Company at Contact Information ay required.",
+            "Supplier name and contact information are required.",
         },
         { status: 400 }
       );

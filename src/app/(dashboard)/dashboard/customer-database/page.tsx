@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Users,
   Search,
@@ -13,7 +13,11 @@ import {
   AlertCircle,
   Wallet,
   X,
+  Eye,
+  Trash2,
+  Printer,
 } from "lucide-react";
+import { createStatementHtml, filterOrdersByDate, formatPeso, getStatementTotals } from "@/lib/customer-statement";
 
 type DepartmentFilter = "ALL" | "SUBLIMATION" | "TARP_STICKERS";
 type PaymentStatusFilter = "ALL" | "Paid" | "Partial" | "Unpaid";
@@ -23,6 +27,8 @@ interface CustomerRecord {
   clientName: string;
   customerType: string;
   contactInfo: string;
+  email: string;
+  facebook: string;
   address: string;
   orders: number;
   totalSpent: number;
@@ -31,11 +37,52 @@ interface CustomerRecord {
   departments: Exclude<DepartmentFilter, "ALL">[];
 }
 
-function formatPeso(amount: number): string {
-  return `₱${Number(amount || 0).toLocaleString("en-PH", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
+interface CustomerOrderItem {
+  id: string;
+  designBatch: string;
+  productName: string;
+  serviceType: string;
+  details: string;
+  qty: number;
+  rate: number;
+  lineTotal: number;
+}
+
+interface CustomerOrder {
+  id: string;
+  orderNo: string;
+  orderKind: "combined" | "per_piece" | "prints";
+  orderDate: string;
+  productionStatus: string;
+  grandTotal: number;
+  totalPaid: number;
+  balance: number;
+  orderStatus: "Active" | "Cancelled" | "Archived";
+  items: CustomerOrderItem[];
+}
+
+interface CustomerPayment {
+  id: string;
+  orderId: string;
+  orderNo: string;
+  paymentDate: string;
+  paymentMethod: string;
+  amount: number;
+}
+
+interface CustomerProfile {
+  customer: Pick<
+    CustomerRecord,
+    "id" | "clientName" | "customerType" | "contactInfo" | "email" | "facebook" | "address"
+  >;
+  summary: {
+    orders: number;
+    purchases: number;
+    payments: number;
+    outstanding: number;
+  };
+  orders: CustomerOrder[];
+  payments: CustomerPayment[];
 }
 
 function getPaymentBadge(status: "Paid" | "Partial" | "Unpaid") {
@@ -63,8 +110,25 @@ export default function CustomerDatabasePage() {
   const [editName, setEditName] = useState("");
   const [editType, setEditType] = useState("Individual");
   const [editContact, setEditContact] = useState("");
+  const [editEmail, setEditEmail] = useState("");
+  const [editFacebook, setEditFacebook] = useState("");
   const [editAddress, setEditAddress] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
+  const [viewingCustomer, setViewingCustomer] =
+    useState<CustomerRecord | null>(null);
+  const [customerProfile, setCustomerProfile] =
+    useState<CustomerProfile | null>(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [profileError, setProfileError] = useState("");
+  const [selectedOrder, setSelectedOrder] = useState<CustomerOrder | null>(
+    null
+  );
+  const [orderDateFrom, setOrderDateFrom] = useState("");
+  const [orderDateTo, setOrderDateTo] = useState("");
+  const [statementHtml, setStatementHtml] = useState("");
+  const [statementReady, setStatementReady] = useState(false);
+  const [statementError, setStatementError] = useState("");
+  const statementFrame = useRef<HTMLIFrameElement>(null);
 
   const fetchCustomers = useCallback(async () => {
     try {
@@ -90,11 +154,86 @@ export default function CustomerDatabasePage() {
   }, [fetchCustomers]);
 
   const openEditModal = (cust: CustomerRecord) => {
+    setViewingCustomer(null);
+    setCustomerProfile(null);
     setEditingCustomer(cust);
     setEditName(cust.clientName);
     setEditType(cust.customerType || "Individual");
     setEditContact(cust.contactInfo === "—" ? "" : cust.contactInfo);
+    setEditEmail(cust.email || "");
+    setEditFacebook(cust.facebook || "");
     setEditAddress(cust.address === "—" ? "" : cust.address);
+  };
+
+  const openCustomerProfile = async (customer: CustomerRecord) => {
+    setViewingCustomer(customer);
+    setCustomerProfile(null);
+    setProfileError("");
+    setProfileLoading(true);
+    setOrderDateFrom("");
+    setOrderDateTo("");
+    try {
+      const response = await fetch(
+        `/api/customers/${encodeURIComponent(customer.id)}`,
+        { cache: "no-store" }
+      );
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || "Failed to load the customer profile.");
+      }
+      setCustomerProfile(data as CustomerProfile);
+    } catch (error) {
+      setProfileError(
+        error instanceof Error
+          ? error.message
+          : "An error occurred while loading the customer profile."
+      );
+    } finally {
+      setProfileLoading(false);
+    }
+  };
+
+  const closeCustomerProfile = () => {
+    setViewingCustomer(null);
+    setCustomerProfile(null);
+    setProfileError("");
+    setSelectedOrder(null);
+    setStatementHtml("");
+  };
+
+  const invalidDateRange = Boolean(orderDateFrom && orderDateTo && orderDateFrom > orderDateTo);
+  const filteredOrders = useMemo(
+    () => customerProfile && !invalidDateRange
+      ? filterOrdersByDate(customerProfile.orders, orderDateFrom, orderDateTo)
+      : [],
+    [customerProfile, orderDateFrom, orderDateTo, invalidDateRange]
+  );
+  const filteredPayments = useMemo(() => {
+    const ids = new Set(filteredOrders.map((order) => order.id));
+    return customerProfile?.payments.filter((payment) => ids.has(payment.orderId)) || [];
+  }, [customerProfile, filteredOrders]);
+  const statementTotals = useMemo(() => getStatementTotals(filteredOrders), [filteredOrders]);
+
+  const openStatement = () => {
+    if (!customerProfile || invalidDateRange) return;
+    setStatementReady(false);
+    setStatementError("");
+    const date = new Date().toLocaleDateString("en-PH", { year: "numeric", month: "long", day: "numeric" });
+    setStatementHtml(createStatementHtml(customerProfile.customer, filteredOrders, orderDateFrom, orderDateTo, date));
+  };
+
+  const printStatement = () => {
+    const frame = statementFrame.current?.contentWindow;
+    if (!frame) {
+      setStatementError("The statement is not ready to print. Please try again.");
+      return;
+    }
+    try {
+      frame.focus();
+      frame.print();
+    } catch {
+      setStatementError("Could not open the print dialog. Please try again.");
+    }
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
@@ -111,6 +250,8 @@ export default function CustomerDatabasePage() {
           clientName: editName.trim(),
           customerType: editType,
           contactInfo: editContact.trim(),
+          email: editEmail.trim(),
+          facebook: editFacebook.trim(),
           address: editAddress.trim(),
         }),
       });
@@ -123,6 +264,26 @@ export default function CustomerDatabasePage() {
       await fetchCustomers();
     } finally {
       setSavingEdit(false);
+    }
+  };
+
+  const handleArchiveCustomer = async (customer: CustomerRecord) => {
+    if (
+      !window.confirm(
+        `Archive ${customer.clientName} and all orders under this name? Orders and payments will be preserved and orders can be restored from Archive.`
+      )
+    ) return;
+    try {
+      const response = await fetch("/api/customers", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: customer.id, clientName: customer.clientName }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Failed to archive customer.");
+      await fetchCustomers();
+    } catch (error) {
+      alert(error instanceof Error ? error.message : "Failed to archive customer.");
     }
   };
 
@@ -140,6 +301,8 @@ export default function CustomerDatabasePage() {
         !query ||
         customer.clientName.toLowerCase().includes(query) ||
         customer.contactInfo.toLowerCase().includes(query) ||
+        customer.email.toLowerCase().includes(query) ||
+        customer.facebook.toLowerCase().includes(query) ||
         customer.address.toLowerCase().includes(query) ||
         customer.customerType.toLowerCase().includes(query) ||
         customer.paymentStatus.toLowerCase().includes(query);
@@ -382,7 +545,7 @@ export default function CustomerDatabasePage() {
                   <th className="px-3 py-3">Payment Status</th>
                   <th className="px-3 py-3 text-right">Balance</th>
                   <th className="px-3 py-3 text-right">Total</th>
-                  <th className="py-3 pl-3 text-right">Edit</th>
+                  <th className="py-3 pl-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -399,7 +562,14 @@ export default function CustomerDatabasePage() {
                   filteredCustomers.map((customer) => (
                     <tr key={customer.id} className="hover:bg-slate-50/80">
                       <td className="py-3 pr-4 font-semibold text-slate-900">
-                        {customer.clientName}
+                        <button
+                          type="button"
+                          onClick={() => openCustomerProfile(customer)}
+                          className="text-left font-semibold text-blue-700 underline-offset-2 hover:text-blue-900 hover:underline"
+                          aria-label={`View orders for ${customer.clientName}`}
+                        >
+                          {customer.clientName}
+                        </button>
                       </td>
                       <td className="px-3 py-3">
                         <span className="inline-flex rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
@@ -408,6 +578,8 @@ export default function CustomerDatabasePage() {
                       </td>
                       <td className="px-3 py-3 text-slate-700">
                         {customer.contactInfo}
+                        {customer.email && <span className="block">{customer.email}</span>}
+                        {customer.facebook && <span className="block">{customer.facebook}</span>}
                       </td>
                       <td className="px-3 py-3 text-slate-700">
                         {customer.address}
@@ -448,6 +620,15 @@ export default function CustomerDatabasePage() {
                           <Pencil className="h-3.5 w-3.5" />
                           <span>Edit</span>
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => handleArchiveCustomer(customer)}
+                          className="ml-2 inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-50"
+                          title="Archive customer and orders"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>Archive</span>
+                        </button>
                       </td>
                     </tr>
                   ))
@@ -457,7 +638,7 @@ export default function CustomerDatabasePage() {
                       colSpan={9}
                       className="py-8 text-center text-sm text-slate-500"
                     >
-                      Walang nahanap na customer record para sa napiling filter o search.
+                      No customer records match the selected filters or search.
                     </td>
                   </tr>
                 )}
@@ -466,6 +647,390 @@ export default function CustomerDatabasePage() {
           </div>
         )}
       </div>
+
+      {viewingCustomer && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-2 backdrop-blur-2xs sm:p-5"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closeCustomerProfile();
+          }}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="customer-profile-title"
+            className="flex max-h-[94vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-sky-200 bg-white shadow-2xl"
+          >
+            <header className="flex items-center justify-between border-b border-sky-100 px-5 py-4">
+              <h2
+                id="customer-profile-title"
+                className="text-base font-extrabold text-sky-800 sm:text-lg"
+              >
+                Customer Profile — {viewingCustomer.clientName}
+              </h2>
+              <button
+                type="button"
+                onClick={closeCustomerProfile}
+                className="rounded-lg p-1.5 text-sky-600 transition hover:bg-sky-50"
+                aria-label="Close customer profile"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </header>
+
+            <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+              {profileLoading ? (
+                <div className="flex items-center justify-center gap-2 py-16 text-sm text-slate-500">
+                  <RefreshCw className="h-4 w-4 animate-spin" />
+                  Loading customer orders...
+                </div>
+              ) : profileError ? (
+                <div
+                  role="alert"
+                  className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700"
+                >
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  {profileError}
+                </div>
+              ) : customerProfile ? (
+                <>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="font-bold text-sky-800">
+                          {customerProfile.customer.clientName}
+                        </h3>
+                        <span className="rounded-full bg-fuchsia-50 px-2.5 py-1 text-[10px] font-bold text-fuchsia-700">
+                          Customer ID: {customerProfile.customer.id}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px] text-sky-500">
+                        {customerProfile.customer.customerType}
+                        {customerProfile.customer.contactInfo
+                          ? ` · ${customerProfile.customer.contactInfo}`
+                          : ""}
+                        {customerProfile.customer.email ? ` · ${customerProfile.customer.email}` : ""}
+                        {customerProfile.customer.facebook ? ` · ${customerProfile.customer.facebook}` : ""}
+                        {customerProfile.customer.address
+                          ? ` · ${customerProfile.customer.address}`
+                          : ""}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(viewingCustomer)}
+                      className="rounded-full border border-sky-300 px-3.5 py-1.5 text-xs font-semibold text-sky-700 transition hover:bg-sky-50"
+                    >
+                      Edit Customer
+                    </button>
+                  </div>
+
+                  <div className="space-y-2 rounded-xl border border-sky-200 bg-sky-50/60 p-3">
+                    <div className="flex flex-wrap items-end gap-3">
+                      <label className="text-xs font-semibold text-slate-700">
+                        From order date
+                        <input type="date" value={orderDateFrom} onChange={(event) => setOrderDateFrom(event.target.value)}
+                          className="mt-1 block rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-slate-900" />
+                      </label>
+                      <label className="text-xs font-semibold text-slate-700">
+                        To order date
+                        <input type="date" value={orderDateTo} onChange={(event) => setOrderDateTo(event.target.value)}
+                          className="mt-1 block rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-slate-900" />
+                      </label>
+                      <button type="button" onClick={() => { setOrderDateFrom(""); setOrderDateTo(""); }}
+                        className="rounded-lg border border-sky-300 bg-white px-3 py-2 text-xs font-semibold text-sky-700 hover:bg-sky-50">Clear</button>
+                      <button type="button" onClick={openStatement} disabled={invalidDateRange}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50">
+                        <Eye className="h-4 w-4" /> View / Print Statement
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-slate-600">Filters orders by order date. Payments and balances are current. Cancelled orders remain in history but are excluded from totals and statements.</p>
+                    {invalidDateRange && <p role="alert" className="text-xs font-semibold text-rose-700">The start date must be on or before the end date.</p>}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                    {[
+                      {
+                        label: "Orders",
+                        value: String(statementTotals.count),
+                      },
+                      {
+                        label: "Purchases",
+                        value: formatPeso(statementTotals.amount),
+                      },
+                      {
+                        label: "Payments",
+                        value: formatPeso(statementTotals.paid),
+                      },
+                      {
+                        label: "Outstanding",
+                        value: formatPeso(statementTotals.balance),
+                      },
+                    ].map((stat) => (
+                      <div
+                        key={stat.label}
+                        className="rounded-xl border border-sky-200 bg-white p-3.5 shadow-sm"
+                      >
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-sky-500">
+                          {stat.label}
+                        </p>
+                        <p className="mt-1 text-lg font-extrabold text-sky-800">
+                          {stat.value}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+
+                  <section>
+                    <h3 className="mb-2 text-sm font-bold text-sky-800">
+                      Combined Order History
+                    </h3>
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[650px] text-left text-xs">
+                        <thead className="border-b border-sky-200 text-[10px] font-bold uppercase tracking-wider text-sky-500">
+                          <tr>
+                            <th className="px-2.5 py-2">Order</th>
+                            <th className="px-2.5 py-2">System</th>
+                            <th className="px-2.5 py-2">Date</th>
+                            <th className="px-2.5 py-2">Status</th>
+                            <th className="px-2.5 py-2">Total</th>
+                            <th className="px-2.5 py-2">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-sky-50">
+                          {filteredOrders.length ? (
+                            filteredOrders.map((order) => (
+                              <tr key={order.id}>
+                                <td className="px-2.5 py-3 font-mono font-bold text-sky-800">
+                                  {order.orderNo}
+                                </td>
+                                <td className="px-2.5 py-3 text-slate-700">
+                                  {order.orderKind === "per_piece"
+                                    ? "Per-Piece"
+                                    : order.orderKind === "prints"
+                                      ? "Prints"
+                                      : "Combined"}
+                                </td>
+                                <td className="px-2.5 py-3 text-slate-700">
+                                  {order.orderDate}
+                                </td>
+                                <td className="px-2.5 py-3 text-slate-700">
+                                  {order.orderStatus === "Cancelled"
+                                    ? "Cancelled"
+                                    : order.productionStatus}
+                                </td>
+                                <td className="px-2.5 py-3 font-semibold text-slate-800">
+                                  {formatPeso(order.grandTotal)}
+                                </td>
+                                <td className="px-2.5 py-3">
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedOrder(order)}
+                                    className="inline-flex items-center gap-1.5 rounded-full border border-sky-300 px-3 py-1.5 font-semibold text-sky-700 transition hover:bg-sky-50"
+                                  >
+                                    <Eye className="h-3.5 w-3.5" />
+                                    Details
+                                  </button>
+                                </td>
+                              </tr>
+                            ))
+                          ) : (
+                            <tr>
+                              <td
+                                colSpan={6}
+                                className="px-2.5 py-6 text-center text-slate-500"
+                              >
+                                No orders match the selected date range.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+
+                  <section>
+                    <h3 className="mb-2 text-sm font-bold text-sky-800">
+                      Payments for Selected Orders
+                    </h3>
+                    <p className="mb-2 text-[11px] text-slate-500">This history shows recorded payment transactions, including those for cancelled orders. Totals also include amounts previously paid when an order was created.</p>
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[560px] text-left text-xs">
+                        <thead className="border-b border-sky-200 text-[10px] font-bold uppercase tracking-wider text-sky-500">
+                          <tr>
+                            <th className="px-2.5 py-2">Date</th>
+                            <th className="px-2.5 py-2">Order</th>
+                            <th className="px-2.5 py-2">Method</th>
+                            <th className="px-2.5 py-2 text-right">Amount</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-sky-50">
+                          {filteredPayments.length ? (
+                            filteredPayments.map((payment) => (
+                              <tr key={payment.id}>
+                                <td className="px-2.5 py-3 text-slate-700">
+                                  {payment.paymentDate}
+                                </td>
+                                <td className="px-2.5 py-3 font-mono font-bold text-sky-800">
+                                  {payment.orderNo}
+                                </td>
+                                <td className="px-2.5 py-3 text-slate-700">
+                                  {payment.paymentMethod}
+                                </td>
+                                <td className="px-2.5 py-3 text-right font-semibold text-slate-800">
+                                  {formatPeso(payment.amount)}
+                                </td>
+                              </tr>
+                            ))
+                          ) : (
+                            <tr>
+                              <td
+                                colSpan={4}
+                                className="px-2.5 py-6 text-center text-slate-500"
+                              >
+                                No payment records for the selected orders.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+                </>
+              ) : null}
+            </div>
+
+            <footer className="flex justify-end border-t border-sky-100 bg-sky-50 px-5 py-3">
+              <button
+                type="button"
+                onClick={closeCustomerProfile}
+                className="rounded-full border border-sky-300 bg-white px-4 py-2 text-xs font-semibold text-sky-700 transition hover:bg-sky-100"
+              >
+                Close
+              </button>
+            </footer>
+          </section>
+        </div>
+      )}
+
+      {statementHtml && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/65 p-2 sm:p-5">
+          <section role="dialog" aria-modal="true" aria-labelledby="statement-title"
+            className="flex h-[94vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-sky-200 bg-white shadow-2xl">
+            <header className="flex items-center justify-between border-b border-sky-100 px-5 py-3">
+              <h2 id="statement-title" className="text-base font-bold text-sky-800">Statement Preview</h2>
+              <button type="button" onClick={() => setStatementHtml("")} aria-label="Close statement preview"
+                className="rounded-lg p-1.5 text-sky-600 hover:bg-sky-50"><X className="h-4 w-4" /></button>
+            </header>
+            <iframe ref={statementFrame} title="Customer statement" srcDoc={statementHtml}
+              sandbox="allow-same-origin allow-modals" onLoad={() => setStatementReady(true)} className="min-h-0 w-full flex-1 border-0" />
+            <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-sky-100 bg-sky-50 px-5 py-3">
+              {statementError && <p role="alert" className="mr-auto text-xs text-rose-700">{statementError}</p>}
+              <button type="button" onClick={() => setStatementHtml("")}
+                className="rounded-lg border border-sky-300 bg-white px-4 py-2 text-xs font-semibold text-sky-700 hover:bg-sky-50">Close</button>
+              <button type="button" onClick={printStatement} disabled={!statementReady}
+                className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"><Printer className="h-4 w-4" /> Print Statement</button>
+            </footer>
+          </section>
+        </div>
+      )}
+
+      {selectedOrder && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/65 p-4">
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="customer-order-title"
+            className="w-full max-w-2xl overflow-hidden rounded-2xl border border-sky-200 bg-white shadow-2xl"
+          >
+            <header className="flex items-center justify-between border-b border-sky-100 px-5 py-4">
+              <div>
+                <h2
+                  id="customer-order-title"
+                  className="text-sm font-extrabold text-sky-800"
+                >
+                  Order Details — {selectedOrder.orderNo}
+                </h2>
+                <p className="mt-1 text-[11px] text-slate-500">
+                  {selectedOrder.orderDate} · {selectedOrder.productionStatus}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedOrder(null)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100"
+                aria-label="Close order details"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </header>
+            <div className="max-h-[65vh] overflow-y-auto p-5">
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[450px] text-left text-xs">
+                  <thead className="border-b border-slate-200 text-[10px] font-bold uppercase text-slate-500">
+                    <tr>
+                      <th className="py-2">Design / Product</th>
+                      <th className="py-2">Service</th>
+                      <th className="py-2 text-right">Qty</th>
+                      <th className="py-2 text-right">Line Total</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {selectedOrder.items.map((item) => (
+                      <tr key={item.id}>
+                        <td className="py-3 pr-3">
+                          <span className="font-semibold text-slate-800">
+                            {item.designBatch} · {item.productName}
+                          </span>
+                          {item.details && (
+                            <span className="mt-1 block text-[11px] text-slate-500">
+                              {item.details}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 text-slate-600">
+                          {item.serviceType || "—"}
+                        </td>
+                        <td className="py-3 text-right text-slate-700">
+                          {item.qty}
+                        </td>
+                        <td className="py-3 text-right font-semibold text-slate-800">
+                          {formatPeso(item.lineTotal)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="mt-4 flex justify-end border-t border-slate-100 pt-4 text-xs">
+                <div className="space-y-1 text-right">
+                  <p className="text-slate-600">
+                    Grand Total:{" "}
+                    <strong className="text-slate-900">
+                      {formatPeso(selectedOrder.grandTotal)}
+                    </strong>
+                  </p>
+                  <p className="text-slate-600">
+                    Balance:{" "}
+                    <strong className="text-amber-700">
+                      {formatPeso(selectedOrder.balance)}
+                    </strong>
+                  </p>
+                </div>
+              </div>
+            </div>
+            <footer className="flex justify-end border-t border-sky-100 bg-sky-50 px-5 py-3">
+              <button
+                type="button"
+                onClick={() => setSelectedOrder(null)}
+                className="rounded-full border border-sky-300 bg-white px-4 py-2 text-xs font-semibold text-sky-700 hover:bg-sky-100"
+              >
+                Close
+              </button>
+            </footer>
+          </section>
+        </div>
+      )}
 
       {/* EDIT CUSTOMER MODAL */}
       {editingCustomer && (
@@ -515,16 +1080,28 @@ export default function CustomerDatabasePage() {
 
               <div>
                 <label className="mb-1 block font-semibold text-slate-600">
-                  Contact Info
+                  Contact Number / Existing Contact
                 </label>
                 <input
-                  type="text"
+                  type="tel"
+                  maxLength={160}
                   value={editContact}
                   onChange={(e) => setEditContact(e.target.value)}
-                  placeholder="Phone, email, or Facebook name"
+                  placeholder="Contact number"
                   className="w-full rounded-xl border border-slate-200 px-3 py-2 text-slate-900"
                 />
               </div>
+
+              <label className="block">
+                <span className="mb-1 block font-semibold text-slate-600">Email</span>
+                <input type="email" maxLength={255} value={editEmail} onChange={(e) => setEditEmail(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-slate-900" />
+              </label>
+              <label className="block">
+                <span className="mb-1 block font-semibold text-slate-600">Facebook</span>
+                <input type="text" maxLength={255} value={editFacebook} onChange={(e) => setEditFacebook(e.target.value)}
+                  placeholder="Facebook name or link" className="w-full rounded-xl border border-slate-200 px-3 py-2 text-slate-900" />
+              </label>
 
               <div>
                 <label className="mb-1 block font-semibold text-slate-600">

@@ -3,15 +3,23 @@ import { NextRequest, NextResponse } from "next/server";
 import type { ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { db } from "@/lib/db";
 import { getSessionUser, logAuditTrail } from "@/lib/audit";
+import { ensureOrderJobCardsTable } from "@/lib/order-job-cards-schema";
+import { ensureCustomerContactSchema } from "@/lib/customer-contact-schema";
+import { ensureProductionStockSchema } from "@/lib/production-stock-schema";
+import { consumesStock, consumeProductionStock, LegacyProductionStockError, ProductionStockError, PRODUCTION_STATUSES } from "@/lib/production-stock";
+import { InvalidDimensionsError, readOrderDimensions } from "@/lib/order-dimensions";
 import {
   hydratePlayerLayoutFromCustomJerseyEntries,
   normalizeCustomJerseyEntries,
   customJerseyEntriesFromPlayerLayout,
+  PlayerLayoutConflictError,
+  syncPlayerLayoutFromCustomJerseyEntries,
 } from "@/lib/custom-jersey";
 import { normalizePlayerLayout } from "@/lib/player-layout";
 
 const MAX_ARTWORK_IMAGE_BYTES = 500 * 1024;
 const MAX_ARTWORK_REQUEST_BYTES = 700 * 1024;
+const MAX_ORDER_UPDATE_REQUEST_BYTES = 12 * 1024 * 1024;
 const MAX_ARTWORK_BASE64_LENGTH =
   4 * Math.ceil(MAX_ARTWORK_IMAGE_BYTES / 3);
 const ARTWORK_DATA_URL_REGEX =
@@ -27,6 +35,8 @@ interface OrderDetailRow extends RowDataPacket {
   customer_name: string;
   customer_type: string;
   contact_info: string | null;
+  customer_email: string | null;
+  customer_facebook: string | null;
   customer_address: string | null;
   delivery_method: string;
   delivery_address: string | null;
@@ -72,6 +82,29 @@ interface ItemRow extends RowDataPacket {
   qty: string | number;
   rate: string | number;
   line_total: string | number;
+}
+
+interface ExistingEditItemRow extends RowDataPacket {
+  id: string;
+  player_list_json: string | null;
+}
+
+interface OrderUpdateItem {
+  id: string;
+  existing: boolean;
+  productId: string | null;
+  designBatch: string;
+  productName: string;
+  serviceType: string | null;
+  details: string | null;
+  specsJson: string;
+  sizeBreakdownJson: string;
+  playerListJson: string;
+  artworkFilesJson: string | null;
+  qty: number;
+  rate: number;
+  lineTotal: number;
+  sortOrder: number;
 }
 
 interface JobCardRow extends RowDataPacket {
@@ -182,12 +215,14 @@ async function appendOrderActivity(
 }
 
 async function buildOrderPayload(orderId: string) {
+  await ensureOrderJobCardsTable();
+  await ensureCustomerContactSchema();
   const [ordRows] = await db.query<OrderDetailRow[]>(
     `SELECT
        id, order_no, order_kind,
        DATE_FORMAT(order_date, '%Y-%m-%d') AS order_date,
        DATE_FORMAT(target_deadline, '%Y-%m-%d') AS target_deadline,
-       is_rush, customer_name, customer_type, contact_info, customer_address,
+       is_rush, customer_name, customer_type, contact_info, customer_email, customer_facebook, customer_address,
        delivery_method, delivery_address, design_link, artwork_status,
        approval_status, DATE_FORMAT(approval_date, '%Y-%m-%d') AS approval_date,
        approved_by, proof_version, customer_notes, internal_notes,
@@ -227,8 +262,9 @@ async function buildOrderPayload(orderId: string) {
       const jobId = `job-${crypto.randomUUID().slice(0, 10)}`;
       await db.query(
         `INSERT INTO order_job_cards
-         (id, order_id, order_item_id, design_batch, product_name, qty, production_status)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         (id, order_id, order_item_id, design_batch, product_name, qty, production_status,
+          qc_layout_ok, qc_color_ok, qc_print_ok, qc_finish_ok)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0)`,
         [
           jobId,
           orderId,
@@ -279,6 +315,8 @@ async function buildOrderPayload(orderId: string) {
     customerName: String(o.customer_name),
     customerType: String(o.customer_type),
     contactInfo: o.contact_info ? String(o.contact_info) : "",
+    customerEmail: o.customer_email ? String(o.customer_email) : "",
+    customerFacebook: o.customer_facebook ? String(o.customer_facebook) : "",
     customerAddress: o.customer_address ? String(o.customer_address) : "",
     deliveryMethod: String(o.delivery_method),
     deliveryAddress: o.delivery_address ? String(o.delivery_address) : "",
@@ -330,8 +368,15 @@ async function buildOrderPayload(orderId: string) {
         productName: String(i.product_name),
         serviceType: i.service_type ? String(i.service_type) : "",
         details: i.details ? String(i.details) : "",
+        length: typeof specs.length === "number" ? specs.length : null,
+        width: typeof specs.width === "number" ? specs.width : null,
+        dimensionUnit: typeof specs.dimensionUnit === "string" ? specs.dimensionUnit : "ft",
         sizes: formatSizesDisplay(i.size_breakdown_json),
         jerseyType: typeof specs.jerseyType === "string" ? specs.jerseyType : "",
+        fabric: typeof specs.fabric === "string" ? specs.fabric : "",
+        setType: typeof specs.setType === "string" ? specs.setType : "",
+        gender: typeof specs.gender === "string" ? specs.gender : "",
+        designType: typeof specs.designType === "string" ? specs.designType : "",
         customization:
           typeof specs.customization === "string" ? specs.customization : "",
         playerList:
@@ -409,17 +454,28 @@ export async function PATCH(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
+    await ensureOrderJobCardsTable();
+    await ensureProductionStockSchema();
+    await ensureCustomerContactSchema();
     const { id } = await context.params;
     const contentLength = Number(req.headers.get("content-length") || 0);
-    if (contentLength > MAX_ARTWORK_REQUEST_BYTES) {
+    const body = await req.json();
+    const action = String(body?.action ?? "").trim();
+    const requestSizeLimit =
+      action === "update_order"
+        ? MAX_ORDER_UPDATE_REQUEST_BYTES
+        : MAX_ARTWORK_REQUEST_BYTES;
+    if (contentLength > requestSizeLimit) {
       return NextResponse.json(
-        { error: "Masyadong malaki ang request. Hanggang 500 KB lang ang image." },
+        {
+          error:
+            action === "update_order"
+              ? "The order update request is too large."
+              : "The request is too large. Images must not exceed 500 KB.",
+        },
         { status: 413 }
       );
     }
-
-    const body = await req.json();
-    const action = String(body?.action ?? "").trim();
 
     const [rows] = await db.query<OrderDetailRow[]>(
       `SELECT id, order_no, customer_name, grand_total, already_paid, amount_paid_now,
@@ -445,13 +501,499 @@ export async function PATCH(
 
     let responseMessage = "Order updated successfully.";
 
-    if (action === "save_artwork") {
+    if (action === "update_order") {
+      if (String(body?.contactInfo ?? "").trim().length > 160 ||
+          String(body?.customerEmail ?? "").trim().length > 255 ||
+          String(body?.customerFacebook ?? "").trim().length > 255) {
+        return NextResponse.json({ error: "Contact information is too long." }, { status: 400 });
+      }
+      const orderNo = String(body?.orderNo ?? "").trim().toUpperCase();
+      const customerName = String(body?.customerName ?? "").trim();
+      const orderKind =
+        body?.orderKind === "per_piece" || body?.orderKind === "prints"
+          ? body.orderKind
+          : "combined";
+      const rawItems = Array.isArray(body?.items) ? body.items : [];
+      if (!orderNo || !customerName || rawItems.length === 0) {
+        return NextResponse.json(
+          { error: "Order number, customer name, and at least one order item are required." },
+          { status: 400 }
+        );
+      }
+
+      const hasInvalidCustomJerseyEntries = rawItems.some(
+        (rawItem: unknown) => {
+          if (
+            typeof rawItem !== "object" ||
+            rawItem === null ||
+            Array.isArray(rawItem)
+          ) {
+            return false;
+          }
+          const item = rawItem as Record<string, unknown>;
+          if (item.customJersey !== true) return false;
+          const entries = normalizeCustomJerseyEntries(item.customJerseyEntries);
+          return (
+            entries.length === 0 ||
+            entries.some(
+              (entry) =>
+                !entry.jerseyName.trim() ||
+                !entry.jerseyNumber.trim() ||
+                !entry.size.trim()
+            )
+          );
+        }
+      );
+      if (hasInvalidCustomJerseyEntries) {
+        return NextResponse.json(
+          {
+            error:
+              "Enter the jersey name, jersey number, and size for each custom jersey entry.",
+          },
+          { status: 400 }
+        );
+      }
+
+      const invalidArtworkIndex = rawItems.findIndex((rawItem: unknown) => {
+        if (
+          typeof rawItem !== "object" ||
+          rawItem === null ||
+          Array.isArray(rawItem)
+        ) {
+          return false;
+        }
+        const artworkImage = String(
+          (rawItem as Record<string, unknown>).artworkImage ?? ""
+        ).trim();
+        return Boolean(
+          artworkImage &&
+            !isValidArtworkImageDataUrl(artworkImage) &&
+            !/^https?:\/\//i.test(artworkImage)
+        );
+      });
+      if (invalidArtworkIndex >= 0) {
+        return NextResponse.json(
+          {
+            error: `The artwork image for item ${invalidArtworkIndex + 1} is invalid or too large.`,
+          },
+          { status: 400 }
+        );
+      }
+
+      const conn = await db.getConnection();
+      try {
+        await conn.beginTransaction();
+        const [lockedOrders] = await conn.query<OrderDetailRow[]>(
+          `SELECT id, order_no, customer_name, grand_total, total_paid,
+                  production_status, order_status
+           FROM orders WHERE id = ? FOR UPDATE`,
+          [id]
+        );
+        if (lockedOrders.length === 0) {
+          await conn.rollback();
+          return NextResponse.json({ error: "Order not found." }, { status: 404 });
+        }
+        const lockedOrder = lockedOrders[0];
+        if (lockedOrder.order_status === "Cancelled") {
+          await conn.rollback();
+          return NextResponse.json(
+            { error: "Cancelled order is locked." },
+            { status: 400 }
+          );
+        }
+        const [consumedItems] = await conn.query<RowDataPacket[]>(
+          `SELECT order_item_id FROM production_stock_consumptions WHERE order_id = ? LIMIT 1`,
+          [id]
+        );
+        const [existingJobs] = await conn.query<RowDataPacket[]>(
+          `SELECT production_status FROM order_job_cards WHERE order_id = ? FOR UPDATE`,
+          [id]
+        );
+        if (consumedItems.length || consumesStock(String(lockedOrder.production_status)) ||
+            existingJobs.some((job) => consumesStock(String(job.production_status)))) {
+          await conn.rollback();
+          return NextResponse.json(
+            { error: "Orders cannot be edited after production starts. Make a manual stock adjustment and create a new order if needed." },
+            { status: 409 }
+          );
+        }
+
+        const [duplicateOrders] = await conn.query<RowDataPacket[]>(
+          `SELECT id FROM orders WHERE order_no = ? AND id <> ? LIMIT 1`,
+          [orderNo, id]
+        );
+        if (duplicateOrders.length > 0) {
+          await conn.rollback();
+          return NextResponse.json(
+            { error: "Another order is already using this order number." },
+            { status: 409 }
+          );
+        }
+
+        const [existingItems] = await conn.query<ExistingEditItemRow[]>(
+          `SELECT id, player_list_json
+           FROM order_items
+           WHERE order_id = ?
+           FOR UPDATE`,
+          [id]
+        );
+        const existingById = new Map(
+          existingItems.map((item) => [String(item.id), item])
+        );
+
+        const normalizedItems: OrderUpdateItem[] = rawItems.map(
+          (rawItem: unknown, index: number): OrderUpdateItem => {
+            const item =
+              typeof rawItem === "object" &&
+              rawItem !== null &&
+              !Array.isArray(rawItem)
+                ? (rawItem as Record<string, unknown>)
+                : {};
+            const requestedId = String(item.id ?? "");
+            const existing = existingById.get(requestedId);
+            const itemId = existing
+              ? requestedId
+              : `itm-${crypto.randomUUID().slice(0, 10)}`;
+            const qty = Math.max(0.001, Number(item.qty) || 1);
+            const rate = Math.max(0, Number(item.rate) || 0);
+            const lineTotal = Number((qty * rate).toFixed(2));
+            const sizes =
+              typeof item.sizes === "string" ? item.sizes.trim() : "";
+            const sizeBreakdown: Record<string, unknown> = {
+              summary: sizes,
+            };
+            for (const part of sizes.split(",")) {
+              const [rawSize, rawQuantity] = part.split(":");
+              const size = (rawSize || "").trim().toUpperCase();
+              const quantity = Number((rawQuantity || "").trim());
+              if (size && Number.isFinite(quantity) && quantity > 0) {
+                sizeBreakdown[size] = quantity;
+              }
+            }
+
+            const customJersey = item.customJersey === true;
+            const customJerseyEntries = customJersey
+              ? normalizeCustomJerseyEntries(item.customJerseyEntries)
+              : [];
+            const summary =
+              typeof item.playerList === "string" ? item.playerList : "";
+            const previousPlayerData = parseJsonSafe<Record<string, unknown>>(
+              existing?.player_list_json,
+              {}
+            );
+            const playerListData: Record<string, unknown> = {
+              ...previousPlayerData,
+              summary,
+              customJersey,
+              customJerseyEntries,
+            };
+            if (customJersey) {
+              playerListData.masterlist =
+                syncPlayerLayoutFromCustomJerseyEntries(
+                  normalizePlayerLayout(previousPlayerData.masterlist),
+                  normalizeCustomJerseyEntries(previousPlayerData.customJerseyEntries),
+                  customJerseyEntries
+                );
+            }
+
+            const artworkImage =
+              typeof item.artworkImage === "string"
+                ? item.artworkImage.trim()
+                : "";
+            const artworkFilesData = artworkImage
+              ? isValidArtworkImageDataUrl(artworkImage)
+                ? { imageDataUrl: artworkImage }
+                : { imageUrl: artworkImage }
+              : null;
+
+            return {
+              id: itemId,
+              existing: Boolean(existing),
+              productId: item.productId ? String(item.productId) : null,
+              designBatch:
+                String(item.designBatch ?? "").trim() ||
+                `Design ${String.fromCharCode(65 + (index % 26))}`,
+              productName:
+                String(item.productName ?? "").trim() || "Custom Item",
+              serviceType:
+                typeof item.serviceType === "string"
+                  ? item.serviceType.trim() || null
+                  : null,
+              details:
+                typeof item.details === "string"
+                  ? item.details.trim() || null
+                  : null,
+              specsJson: JSON.stringify({
+                jerseyType:
+                  typeof item.jerseyType === "string" ? item.jerseyType : "",
+                fabric: typeof item.fabric === "string" ? item.fabric.slice(0, 120) : "",
+                setType: typeof item.setType === "string" ? item.setType.slice(0, 120) : "",
+                gender: typeof item.gender === "string" ? item.gender.slice(0, 120) : "",
+                designType: typeof item.designType === "string" ? item.designType.slice(0, 120) : "",
+                customization:
+                  typeof item.customization === "string"
+                    ? item.customization
+                    : "",
+                ...readOrderDimensions(item),
+              }),
+              sizeBreakdownJson: JSON.stringify(sizeBreakdown),
+              playerListJson: JSON.stringify(playerListData),
+              artworkFilesJson: artworkFilesData
+                ? JSON.stringify(artworkFilesData)
+                : null,
+              qty,
+              rate,
+              lineTotal,
+              sortOrder: index,
+            };
+          }
+        );
+
+        const duplicateItemIds = new Set<string>();
+        for (const item of normalizedItems) {
+          if (item.existing && duplicateItemIds.has(item.id)) {
+            await conn.rollback();
+            return NextResponse.json(
+              { error: "The request contains a duplicate order item." },
+              { status: 400 }
+            );
+          }
+          if (item.existing) duplicateItemIds.add(item.id);
+        }
+
+        const subtotal = Number(
+          normalizedItems
+            .reduce((sum, item) => sum + item.lineTotal, 0)
+            .toFixed(2)
+        );
+        const extrasAmount = Math.max(0, Number(body?.extrasAmount) || 0);
+        const rushFee = Math.max(0, Number(body?.rushFee) || 0);
+        const discountAmount = Math.max(
+          0,
+          Number(body?.discountAmount) || 0
+        );
+        const deliveryFee = Math.max(0, Number(body?.deliveryFee) || 0);
+        const grandTotal = Number(
+          Math.max(
+            0,
+            subtotal + extrasAmount + rushFee + deliveryFee - discountAmount
+          ).toFixed(2)
+        );
+        const totalPaid = Math.max(0, Number(lockedOrder.total_paid) || 0);
+        const balance = Number(Math.max(0, grandTotal - totalPaid).toFixed(2));
+        const paymentStatus =
+          grandTotal > 0 && balance <= 0
+            ? "Paid"
+            : totalPaid > 0
+              ? "Partial"
+              : "Unpaid";
+        const safeOrderDate =
+          String(body?.orderDate ?? "").trim() ||
+          new Date().toISOString().slice(0, 10);
+        const safeDeadline =
+          String(body?.targetDeadline ?? "").trim() || safeOrderDate;
+
+        await conn.query<ResultSetHeader>(
+          `UPDATE orders
+           SET order_no = ?, order_kind = ?, order_date = ?, target_deadline = ?,
+               is_rush = ?, customer_name = ?, customer_type = ?, contact_info = ?,
+               customer_email = CASE WHEN ? THEN ? ELSE customer_email END,
+               customer_facebook = CASE WHEN ? THEN ? ELSE customer_facebook END,
+               customer_address = ?, delivery_method = ?, delivery_address = ?,
+               design_link = ?, artwork_status = ?, approval_status = ?,
+               approval_date = ?, approved_by = ?, proof_version = ?,
+               customer_notes = ?, internal_notes = ?, subtotal = ?,
+               extras_amount = ?, rush_fee = ?, discount_amount = ?,
+               delivery_fee = ?, grand_total = ?, balance = ?, payment_status = ?,
+               sales_channel = ?, delivery_status = ?
+           WHERE id = ?`,
+          [
+            orderNo,
+            orderKind,
+            safeOrderDate,
+            safeDeadline,
+            body?.isRush ? 1 : 0,
+            customerName,
+            String(body?.customerType ?? "Individual").trim() || "Individual",
+            String(body?.contactInfo ?? "").trim() || null,
+            body?.customerEmail !== undefined, String(body?.customerEmail ?? "").trim() || null,
+            body?.customerFacebook !== undefined, String(body?.customerFacebook ?? "").trim() || null,
+            String(body?.customerAddress ?? "").trim() || null,
+            String(body?.deliveryMethod ?? "Store Pickup").trim() || "Store Pickup",
+            String(body?.deliveryAddress ?? "").trim() || null,
+            String(body?.designLink ?? "").trim() || null,
+            String(body?.artworkStatus ?? "No Artwork Yet").trim(),
+            String(body?.approvalStatus ?? "Pending Approval").trim(),
+            body?.approvalDate
+              ? String(body.approvalDate).trim().slice(0, 10)
+              : null,
+            String(body?.approvedBy ?? "").trim() || null,
+            String(body?.proofVersion ?? "V1").trim() || "V1",
+            String(body?.customerNotes ?? "").trim() || null,
+            String(body?.internalNotes ?? "").trim() || null,
+            subtotal.toFixed(2),
+            extrasAmount.toFixed(2),
+            rushFee.toFixed(2),
+            discountAmount.toFixed(2),
+            deliveryFee.toFixed(2),
+            grandTotal.toFixed(2),
+            balance.toFixed(2),
+            paymentStatus,
+            String(body?.salesChannel ?? "In-store").trim() || "In-store",
+            String(body?.deliveryStatus ?? "For Pickup").trim() || "For Pickup",
+            id,
+          ]
+        );
+
+        for (const item of normalizedItems) {
+          if (item.existing) {
+            await conn.query<ResultSetHeader>(
+              `UPDATE order_items
+               SET product_id = ?, design_batch = ?, product_name = ?,
+                   service_type = ?, details = ?, specs_json = ?,
+                   size_breakdown_json = ?, player_list_json = ?,
+                   artwork_files_json = ?, qty = ?, rate = ?, line_total = ?,
+                   sort_order = ?
+               WHERE id = ? AND order_id = ?`,
+              [
+                item.productId,
+                item.designBatch,
+                item.productName,
+                item.serviceType,
+                item.details,
+                item.specsJson,
+                item.sizeBreakdownJson,
+                item.playerListJson,
+                item.artworkFilesJson,
+                item.qty,
+                item.rate.toFixed(2),
+                item.lineTotal.toFixed(2),
+                item.sortOrder,
+                item.id,
+                id,
+              ]
+            );
+            const [jobs] = await conn.query<RowDataPacket[]>(
+              `SELECT id FROM order_job_cards
+               WHERE order_id = ? AND order_item_id = ? LIMIT 1`,
+              [id, item.id]
+            );
+            if (jobs.length > 0) {
+              await conn.query<ResultSetHeader>(
+                `UPDATE order_job_cards
+                 SET design_batch = ?, product_name = ?, qty = ?
+                 WHERE order_id = ? AND order_item_id = ?`,
+                [item.designBatch, item.productName, item.qty, id, item.id]
+              );
+            } else {
+              await conn.query<ResultSetHeader>(
+                `INSERT INTO order_job_cards (
+                   id, order_id, order_item_id, design_batch, product_name, qty,
+                   production_status, qc_layout_ok, qc_color_ok, qc_print_ok,
+                   qc_finish_ok
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0)`,
+                [
+                  `job-${crypto.randomUUID().slice(0, 10)}`,
+                  id,
+                  item.id,
+                  item.designBatch,
+                  item.productName,
+                  item.qty,
+                  lockedOrder.production_status || "Pending",
+                ]
+              );
+            }
+          } else {
+            await conn.query<ResultSetHeader>(
+              `INSERT INTO order_items (
+                 id, order_id, product_id, design_batch, product_name,
+                 service_type, details, specs_json, size_breakdown_json,
+                 player_list_json, artwork_files_json, qty, rate, line_total,
+                 sort_order
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              [
+                item.id,
+                id,
+                item.productId,
+                item.designBatch,
+                item.productName,
+                item.serviceType,
+                item.details,
+                item.specsJson,
+                item.sizeBreakdownJson,
+                item.playerListJson,
+                item.artworkFilesJson,
+                item.qty,
+                item.rate.toFixed(2),
+                item.lineTotal.toFixed(2),
+                item.sortOrder,
+              ]
+            );
+            await conn.query<ResultSetHeader>(
+              `INSERT INTO order_job_cards (
+                 id, order_id, order_item_id, design_batch, product_name, qty,
+                 production_status, qc_layout_ok, qc_color_ok, qc_print_ok,
+                 qc_finish_ok
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0)`,
+              [
+                `job-${crypto.randomUUID().slice(0, 10)}`,
+                id,
+                item.id,
+                item.designBatch,
+                item.productName,
+                item.qty,
+                lockedOrder.production_status || "Pending",
+              ]
+            );
+          }
+        }
+
+        const retainedItemIds = normalizedItems
+          .filter((item) => item.existing)
+          .map((item) => item.id);
+        for (const existing of existingItems) {
+          if (!retainedItemIds.includes(String(existing.id))) {
+            await conn.query<ResultSetHeader>(
+              `DELETE FROM order_job_cards
+               WHERE order_id = ? AND order_item_id = ?`,
+              [id, existing.id]
+            );
+            await conn.query<ResultSetHeader>(
+              `DELETE FROM order_items WHERE id = ? AND order_id = ?`,
+              [existing.id, id]
+            );
+          }
+        }
+
+        await conn.commit();
+      } catch (error) {
+        await conn.rollback();
+        throw error;
+      } finally {
+        conn.release();
+      }
+
+      await appendOrderActivity(
+        id,
+        "Order Updated",
+        "Order details and line items were updated.",
+        actor
+      );
+      await logAuditTrail({
+        user: actor,
+        action: "Updated Order",
+        module: "Orders & Production",
+        orderOrRecord: `${orderNo} - ${customerName}`,
+        details: `Updated ${rawItems.length} line item(s).`,
+      });
+      responseMessage = `Order ${orderNo} was updated.`;
+    } else if (action === "save_artwork") {
       const orderItemId = String(body?.orderItemId ?? "").trim();
       const artworkImage = String(body?.artworkImage ?? "").trim();
 
       if (!orderItemId) {
         return NextResponse.json(
-          { error: "Hindi makita ang order item para sa image." },
+          { error: "The order item for this image could not be found." },
           { status: 400 }
         );
       }
@@ -460,7 +1002,7 @@ export async function PATCH(
         return NextResponse.json(
           {
             error:
-              "Pumili ng valid na PNG, JPG, o WEBP image na hindi lalagpas sa 500 KB.",
+              "Choose a valid PNG, JPG, or WEBP image no larger than 500 KB.",
           },
           { status: 400 }
         );
@@ -472,7 +1014,7 @@ export async function PATCH(
       );
       if (itemRows.length === 0) {
         return NextResponse.json(
-          { error: "Hindi makita ang order item para sa image." },
+          { error: "The order item for this image could not be found." },
           { status: 404 }
         );
       }
@@ -489,8 +1031,8 @@ export async function PATCH(
       );
 
       responseMessage = artworkImage
-        ? `Na-upload at na-save na ang design image para sa ${current.order_no}.`
-        : `Na-remove na ang design image para sa ${current.order_no}.`;
+        ? `The design image for ${current.order_no} was uploaded and saved.`
+        : `The design image for ${current.order_no} was removed.`;
 
       await appendOrderActivity(
         id,
@@ -508,6 +1050,53 @@ export async function PATCH(
         orderOrRecord: `${current.order_no} - ${current.customer_name}`,
         details: `Order item: ${orderItemId}`,
       });
+    } else if (action === "reconcile_production_stock") {
+      const jobId = String(body?.jobId ?? "").trim();
+      const itemId = String(body?.orderItemId ?? "").trim();
+      const notes = String(body?.notes ?? "").trim();
+      if (!jobId || !itemId || !notes || notes.length > 1000) {
+        return NextResponse.json({ error: "Job, item, and reconciliation notes are required." }, { status: 400 });
+      }
+      const conn = await db.getConnection();
+      try {
+        await conn.beginTransaction();
+        const [lockedOrders] = await conn.query<RowDataPacket[]>(
+          `SELECT order_status FROM orders WHERE id = ? FOR UPDATE`, [id]
+        );
+        const [jobs] = await conn.query<RowDataPacket[]>(
+          `SELECT order_item_id, production_status FROM order_job_cards WHERE id = ? AND order_id = ? FOR UPDATE`,
+          [jobId, id]
+        );
+        const [consumed] = await conn.query<RowDataPacket[]>(
+          `SELECT order_item_id FROM production_stock_consumptions WHERE order_item_id = ?`,
+          [itemId]
+        );
+        if (!lockedOrders.length || lockedOrders[0].order_status !== "Active" ||
+            !jobs.length || String(jobs[0].order_item_id) !== itemId ||
+            !consumesStock(String(jobs[0].production_status)) || consumed.length) {
+          await conn.rollback();
+          return NextResponse.json({ error: "This job is not eligible for legacy stock reconciliation." }, { status: 409 });
+        }
+        await conn.query(
+          `INSERT INTO production_stock_consumptions (order_item_id, order_id) VALUES (?, ?)`,
+          [itemId, id]
+        );
+        await conn.query(
+          `INSERT INTO production_stock_reconciliations (order_item_id, reconciled_by, notes) VALUES (?, ?, ?)`,
+          [itemId, actor, notes]
+        );
+        await conn.query(
+          `INSERT INTO order_activity_logs (id, order_id, action_label, description, actor) VALUES (?, ?, ?, ?, ?)`,
+          [`act-${crypto.randomUUID().slice(0, 10)}`, id, "Production Stock Reconciled", notes, actor]
+        );
+        await conn.commit();
+      } catch (error) {
+        await conn.rollback();
+        throw error;
+      } finally {
+        conn.release();
+      }
+      responseMessage = "Previous production stock was marked as reconciled. No stock was deducted.";
     } else if (action === "update_job") {
       const jobId = String(body?.jobId ?? "").trim();
       const orderItemId = String(body?.orderItemId ?? "").trim();
@@ -526,11 +1115,18 @@ export async function PATCH(
         ? normalizePlayerLayout(body.playerLayout)
         : null;
 
+      if (!jobId || !orderItemId || !PRODUCTION_STATUSES.some((status) => status === nextStatus)) {
+        return NextResponse.json(
+          { error: "A valid production job, item, and status are required." },
+          { status: 400 }
+        );
+      }
+
       if (artworkImage && !isValidArtworkImageDataUrl(artworkImage)) {
         return NextResponse.json(
           {
             error:
-              "Pumili ng valid na PNG, JPG, o WEBP image na hindi lalagpas sa 500 KB.",
+              "Choose a valid PNG, JPG, or WEBP image no larger than 500 KB.",
           },
           { status: 400 }
         );
@@ -538,20 +1134,44 @@ export async function PATCH(
 
       if (hasPlayerLayout && !playerLayout) {
         return NextResponse.json(
-          { error: "Hindi valid ang Player Layout Masterlist data." },
+          { error: "The Player Layout Masterlist data is invalid." },
           { status: 400 }
         );
       }
 
       if (hasPlayerLayout && !orderItemId) {
         return NextResponse.json(
-          { error: "Hindi makita ang order item para sa Player Layout Masterlist." },
+          { error: "The order item for the Player Layout Masterlist could not be found." },
           { status: 400 }
         );
       }
 
+      const conn = await db.getConnection();
+      try {
+        await conn.beginTransaction();
+        const [lockedOrders] = await conn.query<RowDataPacket[]>(
+          `SELECT order_status FROM orders WHERE id = ? FOR UPDATE`,
+          [id]
+        );
+        if (!lockedOrders.length || lockedOrders[0].order_status !== "Active") {
+          throw new ProductionStockError("Only active orders can be updated.");
+        }
+        const [jobs] = await conn.query<RowDataPacket[]>(
+          `SELECT order_item_id, production_status FROM order_job_cards WHERE id = ? AND order_id = ? FOR UPDATE`,
+          [jobId, id]
+        );
+        if (!jobs.length || String(jobs[0].order_item_id) !== orderItemId) {
+          throw new ProductionStockError("The production job does not match the order item.");
+        }
+        const [consumed] = await conn.query<RowDataPacket[]>(
+          `SELECT order_item_id FROM production_stock_consumptions WHERE order_item_id = ?`,
+          [orderItemId]
+        );
+        if (!consumed.length && consumesStock(String(jobs[0].production_status))) {
+          throw new LegacyProductionStockError("This job started before stock tracking was enabled. Reconcile its stock manually before updating it.");
+        }
       if (playerLayout) {
-        const [itemRows] = await db.query<RowDataPacket[]>(
+        const [itemRows] = await conn.query<RowDataPacket[]>(
           `SELECT player_list_json
            FROM order_items
            WHERE id = ? AND order_id = ?
@@ -559,8 +1179,9 @@ export async function PATCH(
           [orderItemId, id]
         );
         if (itemRows.length === 0) {
+          await conn.rollback();
           return NextResponse.json(
-            { error: "Hindi makita ang order item para sa Player Layout Masterlist." },
+            { error: "The order item for the Player Layout Masterlist could not be found." },
             { status: 404 }
           );
         }
@@ -569,6 +1190,17 @@ export async function PATCH(
           itemRows[0].player_list_json,
           {}
         );
+        if (consumed.length) {
+          const previousLayout = hydratePlayerLayoutFromCustomJerseyEntries(
+            normalizePlayerLayout(previousPlayerData.masterlist),
+            normalizeCustomJerseyEntries(previousPlayerData.customJerseyEntries)
+          );
+          const sizesOf = (layout: typeof playerLayout) =>
+            layout.players.map((player) => player.jerseySize.trim().toUpperCase()).filter(Boolean).sort().join(",");
+          if (sizesOf(previousLayout) !== sizesOf(playerLayout)) {
+            throw new ProductionStockError("Jersey sizes cannot be changed after stock is consumed. Adjust stock manually and create a new order if needed.");
+          }
+        }
         const nextPlayerData: Record<string, unknown> = {
           ...previousPlayerData,
           masterlist: playerLayout,
@@ -580,7 +1212,7 @@ export async function PATCH(
               previousPlayerData.customJerseyEntries
             );
         }
-        await db.query(
+        await conn.query(
           `UPDATE order_items
            SET player_list_json = ?
            WHERE id = ? AND order_id = ?`,
@@ -592,8 +1224,12 @@ export async function PATCH(
         );
       }
 
+      if (consumesStock(nextStatus) && !consumed.length) {
+        await consumeProductionStock(conn, id, orderItemId, current.order_no);
+      }
+
       if (jobId) {
-        await db.query(
+        await conn.query(
           `UPDATE order_job_cards
            SET production_status = ?,
                qc_layout_ok = ?,
@@ -606,14 +1242,14 @@ export async function PATCH(
       }
 
       if (artworkImage && orderItemId) {
-        await db.query(
+        await conn.query(
           `UPDATE order_items
            SET artwork_files_json = ?
            WHERE id = ? AND order_id = ?`,
           [JSON.stringify({ imageDataUrl: artworkImage }), orderItemId, id]
         );
       } else if (artworkImage) {
-        await db.query(
+        await conn.query(
           `UPDATE order_items
            SET artwork_files_json = ?
            WHERE order_id = ?`,
@@ -621,17 +1257,16 @@ export async function PATCH(
         );
       }
 
-      const [allJobs] = await db.query<RowDataPacket[]>(
+      const [allJobs] = await conn.query<RowDataPacket[]>(
         `SELECT production_status FROM order_job_cards WHERE order_id = ?`,
         [id]
       );
-      const orderProdStatus =
-        allJobs.length > 0 &&
-        allJobs.every((j) => String(j.production_status) === nextStatus)
-          ? nextStatus
-          : nextStatus;
+      const orderProdStatus = allJobs.reduce((earliest, job) => {
+        const index = PRODUCTION_STATUSES.findIndex((status) => status === String(job.production_status));
+        return Math.min(earliest, index < 0 ? 0 : index);
+      }, PRODUCTION_STATUSES.length - 1);
 
-      await db.query(
+      await conn.query(
         `UPDATE orders
          SET production_status = ?,
              assigned_staff = COALESCE(NULLIF(?, ''), assigned_staff),
@@ -640,7 +1275,7 @@ export async function PATCH(
              internal_notes = ?
          WHERE id = ?`,
         [
-          orderProdStatus,
+          PRODUCTION_STATUSES[orderProdStatus],
           assignedStaff,
           priority,
           priority,
@@ -649,25 +1284,31 @@ export async function PATCH(
           id,
         ]
       );
-
-      await appendOrderActivity(
-        id,
-        "Production Job Updated",
-        `Job ${jobId || "item"} set to ${nextStatus}`,
-        actor
-      );
-
-      await logAuditTrail({
-        user: actor,
-        action: "Updated Production Job",
-        module: "Orders & Production",
-        orderOrRecord: `${current.order_no} - ${current.customer_name}`,
-        details: `Job: ${jobId}, Status: ${nextStatus}`,
-      });
+        await conn.query(
+          `INSERT INTO order_activity_logs (id, order_id, action_label, description, actor) VALUES (?, ?, ?, ?, ?)`,
+          [`act-${crypto.randomUUID().slice(0, 10)}`, id, "Production Job Updated", `Job ${jobId} set to ${nextStatus}`, actor]
+        );
+        await conn.query(
+          `INSERT INTO audit_trails (id, user_name, action, module, order_or_record, details) VALUES (?, ?, ?, ?, ?, ?)`,
+          [crypto.randomUUID(), actor, "Updated Production Job", "Orders & Production", `${current.order_no} - ${current.customer_name}`, `Job: ${jobId}, Status: ${nextStatus}`]
+        );
+        await conn.commit();
+      } catch (error) {
+        await conn.rollback();
+        if (error instanceof ProductionStockError) {
+          return NextResponse.json(
+            { error: error.message, code: error instanceof LegacyProductionStockError ? "LEGACY_RECONCILIATION_REQUIRED" : "STOCK_ERROR" },
+            { status: 409 }
+          );
+        }
+        throw error;
+      } finally {
+        conn.release();
+      }
 
       responseMessage = hasPlayerLayout
-        ? `Na-save na ang Job Card at Player Layout Masterlist (${nextStatus}) para sa ${current.order_no}.`
-        : `Na-save na ang Job Card (${nextStatus}) para sa ${current.order_no}.`;
+        ? `The Job Card and Player Layout Masterlist for ${current.order_no} were saved (${nextStatus}).`
+        : `The Job Card for ${current.order_no} was saved (${nextStatus}).`;
     } else if (action === "add_payment") {
       const amount = Number(body?.amount ?? 0);
       const paymentDate = String(body?.paymentDate ?? "").trim();
@@ -676,7 +1317,7 @@ export async function PATCH(
 
       if (!Number.isFinite(amount) || amount <= 0) {
         return NextResponse.json(
-          { error: "Ilagay ang tamang Amount (> 0)." },
+          { error: "Enter a valid amount greater than zero." },
           { status: 400 }
         );
       }
@@ -746,7 +1387,7 @@ export async function PATCH(
         details: `Paid: ₱${amount.toFixed(2)} via ${paymentMethod}, Balance: ₱${newBalance.toFixed(2)}`,
       });
 
-      responseMessage = `Na-record na ang bayad na ₱${amount.toFixed(2)} (${nextPaymentStatus}) para sa ${current.order_no}.`;
+      responseMessage = `Payment of ₱${amount.toFixed(2)} was recorded for ${current.order_no} (${nextPaymentStatus}).`;
     } else if (action === "cancel") {
       await db.query(
         `UPDATE orders SET order_status = 'Cancelled' WHERE id = ?`,
@@ -768,7 +1409,7 @@ export async function PATCH(
         details: "Order cancelled and locked",
       });
 
-      responseMessage = `Na-cancel at na-lock na ang order ${current.order_no}.`;
+      responseMessage = `Order ${current.order_no} was cancelled and locked.`;
     } else if (action === "archive") {
       await db.query(
         `UPDATE orders SET order_status = 'Archived', archived_at = NOW() WHERE id = ?`,
@@ -790,7 +1431,7 @@ export async function PATCH(
         details: "Order archived",
       });
 
-      responseMessage = `Na-archive na ang order ${current.order_no}.`;
+      responseMessage = `Order ${current.order_no} was archived.`;
     } else {
       return NextResponse.json({ error: "Unsupported action." }, { status: 400 });
     }
@@ -801,6 +1442,12 @@ export async function PATCH(
       order: updatedOrder,
     });
   } catch (err: unknown) {
+    if (err instanceof PlayerLayoutConflictError) {
+      return NextResponse.json({ error: err.message }, { status: 409 });
+    }
+    if (err instanceof InvalidDimensionsError) {
+      return NextResponse.json({ error: err.message }, { status: 400 });
+    }
     const e = err as { sqlMessage?: string; message?: string };
     return NextResponse.json(
       { error: e?.sqlMessage || e?.message || "Failed to update order." },
@@ -814,13 +1461,18 @@ export async function DELETE(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
+    await ensureProductionStockSchema();
     const { id } = await context.params;
     const [result] = await db.query<ResultSetHeader>(
-      `DELETE FROM orders WHERE id = ?`,
-      [id]
+      `DELETE FROM orders WHERE id = ?
+       AND NOT EXISTS (SELECT 1 FROM production_stock_consumptions WHERE order_id = ?)`,
+      [id, id]
     );
     if (result.affectedRows === 0) {
-      return NextResponse.json({ error: "Order not found." }, { status: 404 });
+      return NextResponse.json(
+        { error: "Order not found or production stock has already been consumed. Archive the order instead." },
+        { status: 409 }
+      );
     }
     return NextResponse.json({
       deleted: true,

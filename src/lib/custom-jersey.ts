@@ -2,7 +2,7 @@ import {
   createEmptyPlayerLayout,
   PLAYER_LAYOUT_ROW_COUNT,
   type PlayerLayoutData,
-} from "@/lib/player-layout";
+} from "./player-layout";
 
 export interface CustomJerseyEntry {
   id: string;
@@ -57,6 +57,70 @@ export function hydratePlayerLayoutFromCustomJerseyEntries(
             jerseySize: row.jerseySize || entry.size,
           }
         : row;
+    }),
+  };
+}
+
+export class PlayerLayoutConflictError extends Error {}
+
+export function syncPlayerLayoutFromCustomJerseyEntries(
+  layout: PlayerLayoutData | null,
+  previousEntries: CustomJerseyEntry[],
+  entries: CustomJerseyEntry[]
+): PlayerLayoutData {
+  const base = layout || createEmptyPlayerLayout();
+  const unchanged = JSON.stringify(previousEntries) === JSON.stringify(entries);
+  if (unchanged) return hydratePlayerLayoutFromCustomJerseyEntries(base, entries);
+
+  if (base.players.some((player, index) =>
+    index >= previousEntries.length &&
+    (player.playerName || player.jerseyNo || player.jerseySize || player.shortSize ||
+      player.layoutDone || player.remarks || player.specialInstructions)
+  )) {
+    throw new PlayerLayoutConflictError(
+      "The job masterlist contains additional player details. Update the player list in the job card first."
+    );
+  }
+
+  const retainedIds = new Set(entries.map((entry) => entry.id));
+  if (previousEntries.some((entry, index) => {
+    const player = base.players[index];
+    return !retainedIds.has(entry.id) && player &&
+      (player.shortSize || player.layoutDone || player.remarks || player.specialInstructions ||
+        (player.playerName && player.playerName !== entry.jerseyName) ||
+        (player.jerseyNo && player.jerseyNo !== entry.jerseyNumber) ||
+        (player.jerseySize && player.jerseySize !== entry.size));
+  })) {
+    throw new PlayerLayoutConflictError(
+      "A removed player has additional job masterlist details. Update the player list in the job card first."
+    );
+  }
+
+  const oldPlayers = new Map(previousEntries.map((entry, index) => [entry.id, {
+    entry,
+    player: base.players[index],
+  }]));
+  const empty = createEmptyPlayerLayout();
+  return {
+    ...base,
+    finalVerification: empty.finalVerification,
+    approvedForPrinting: "",
+    players: empty.players.map((emptyPlayer, index) => {
+      const entry = entries[index];
+      if (!entry) return emptyPlayer;
+      const previous = oldPlayers.get(entry.id);
+      const player = previous?.player || emptyPlayer;
+      const identityChanged = !previous ||
+        previous.entry.jerseyName !== entry.jerseyName ||
+        previous.entry.jerseyNumber !== entry.jerseyNumber ||
+        previous.entry.size !== entry.size;
+      return {
+        ...player,
+        playerName: entry.jerseyName,
+        jerseyNo: entry.jerseyNumber,
+        jerseySize: entry.size,
+        layoutDone: identityChanged ? false : player.layoutDone,
+      };
     }),
   };
 }

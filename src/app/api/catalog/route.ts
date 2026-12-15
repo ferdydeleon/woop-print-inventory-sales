@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import type { RowDataPacket } from "mysql2/promise";
 import { db } from "@/lib/db";
+import { ensureProductionStockSchema } from "@/lib/production-stock-schema";
 
 interface CategoryRow extends RowDataPacket {
   id: string;
@@ -43,6 +44,7 @@ interface BomItemRow extends RowDataPacket {
 
 export async function GET() {
   try {
+    await ensureProductionStockSchema();
     const [categoryRows] = await db.query<CategoryRow[]>(
       `SELECT id, name, department
        FROM catalog_categories
@@ -80,14 +82,15 @@ export async function GET() {
 
     const [bomRows] = await db.query<BomItemRow[]>(
       `SELECT
-         id,
-         product_id,
-         material_id,
-         material_name,
-         size_variant,
-         qty_per_unit,
-         unit
-       FROM product_bom_items`
+         b.id,
+         b.product_id,
+         l.material_id,
+         b.material_name,
+         b.size_variant,
+         b.qty_per_unit,
+         b.unit
+       FROM product_bom_items b
+       LEFT JOIN product_bom_inventory_links l ON l.bom_item_id = b.id`
     );
 
     const tiersByProduct = new Map<

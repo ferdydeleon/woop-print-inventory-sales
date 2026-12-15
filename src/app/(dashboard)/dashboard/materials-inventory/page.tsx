@@ -110,6 +110,7 @@ export default function MaterialsInventoryPage() {
 
   // Add Material Modal state
   const [showAddMaterial, setShowAddMaterial] = useState(false);
+  const [stockInMaterial, setStockInMaterial] = useState<MaterialItem | null>(null);
   const [materialName, setMaterialName] = useState("");
   const [materialCode, setMaterialCode] = useState("");
   const [materialCategory, setMaterialCategory] = useState("Blank Shirts");
@@ -259,6 +260,7 @@ export default function MaterialsInventoryPage() {
           category: materialCategory.trim() || "Blank Shirts",
           department: materialDept,
           stockQuantity: Number(stockQuantity || 0),
+          stockInMaterialId: stockInMaterial?.id,
           unit: unitOfMeasurement.trim() || "Pieces",
           adjustmentReason: adjustmentReason.trim(),
         }),
@@ -285,6 +287,7 @@ export default function MaterialsInventoryPage() {
       setStockQuantity("1");
       setUnitOfMeasurement("Pieces");
       setAdjustmentReason("");
+      setStockInMaterial(null);
       setShowAddMaterial(false);
     } catch {
       setSubmitError("Network error habang sine-save ang material.");
@@ -349,6 +352,14 @@ export default function MaterialsInventoryPage() {
             type="button"
             onClick={() => {
               setSubmitError(null);
+              setStockInMaterial(null);
+              setMaterialName("");
+              setMaterialCode("");
+              setMaterialCategory("Blank Shirts");
+              setMaterialDept("Shared / Both");
+              setStockQuantity("1");
+              setUnitOfMeasurement("Pieces");
+              setAdjustmentReason("");
               setShowAddMaterial(true);
             }}
             className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-2xs transition hover:bg-blue-700"
@@ -452,6 +463,25 @@ export default function MaterialsInventoryPage() {
                         <div className="inline-flex items-center gap-2">
                           <button
                             type="button"
+                            onClick={() => {
+                              setStockInMaterial(item);
+                              setMaterialName(item.name);
+                              setMaterialCode(item.code);
+                              setMaterialCategory(item.category);
+                              setMaterialDept(item.department);
+                              setUnitOfMeasurement(item.unit);
+                              setStockQuantity("1");
+                              setAdjustmentReason("");
+                              setSubmitError(null);
+                              setShowAddMaterial(true);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50/70 px-2.5 py-1 text-xs font-semibold text-blue-700 transition hover:bg-blue-100"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            <span>Stock In</span>
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => handleCopyCode(item.code)}
                             title={`Copy code ${item.code}`}
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-100"
@@ -502,7 +532,7 @@ export default function MaterialsInventoryPage() {
           <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h3 className="text-base font-bold text-slate-900">
-                Add Material
+                {stockInMaterial ? "Stock In" : "Add Material"}
               </h3>
               <button
                 type="button"
@@ -531,6 +561,7 @@ export default function MaterialsInventoryPage() {
                   type="text"
                   required
                   value={materialName}
+                  readOnly={Boolean(stockInMaterial)}
                   onChange={(e) => setMaterialName(e.target.value)}
                   placeholder="e.g. Drifit Shirt White L"
                   className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-slate-900"
@@ -546,6 +577,7 @@ export default function MaterialsInventoryPage() {
                     type="text"
                     required
                     value={materialCode}
+                    readOnly={Boolean(stockInMaterial)}
                     onChange={(e) => setMaterialCode(e.target.value)}
                     placeholder="e.g. SHT-W-L"
                     className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 uppercase"
@@ -561,6 +593,7 @@ export default function MaterialsInventoryPage() {
                     list="material-category-options"
                     required
                     value={materialCategory}
+                    readOnly={Boolean(stockInMaterial)}
                     onChange={(e) => setMaterialCategory(e.target.value)}
                     className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-slate-900"
                   />
@@ -578,6 +611,7 @@ export default function MaterialsInventoryPage() {
                 </label>
                 <select
                   value={materialDept}
+                  disabled={Boolean(stockInMaterial)}
                   onChange={(e) =>
                     setMaterialDept(e.target.value as MaterialDeptLabel)
                   }
@@ -594,11 +628,12 @@ export default function MaterialsInventoryPage() {
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-xs font-semibold text-slate-700">
-                    Stock Quantity
+                    {stockInMaterial ? "Quantity to Add" : "Stock Quantity"}
                   </label>
                   <input
                     type="number"
-                    step="any"
+                    step="0.001"
+                    min={stockInMaterial ? "0.001" : undefined}
                     required
                     value={stockQuantity}
                     onChange={(e) => setStockQuantity(e.target.value)}
@@ -615,6 +650,7 @@ export default function MaterialsInventoryPage() {
                     list="material-unit-options"
                     required
                     value={unitOfMeasurement}
+                    readOnly={Boolean(stockInMaterial)}
                     onChange={(e) => setUnitOfMeasurement(e.target.value)}
                     className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-slate-900"
                   />
@@ -652,7 +688,7 @@ export default function MaterialsInventoryPage() {
                   disabled={isSubmitting}
                   className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
                 >
-                  {isSubmitting ? "Saving..." : "Save Material"}
+                  {isSubmitting ? "Saving..." : stockInMaterial ? "Add Stock" : "Save Material"}
                 </button>
               </div>
             </form>

@@ -113,6 +113,7 @@ export async function POST(req: NextRequest) {
     const unit = String(body?.unit ?? "Pieces").trim() || "Pieces";
     const adjustmentReason = String(body?.adjustmentReason ?? "").trim();
     const stockQuantity = Number(body?.stockQuantity ?? 0);
+    const stockInMaterialId = String(body?.stockInMaterialId ?? "").trim();
 
     if (!name || !code) {
       return NextResponse.json(
@@ -128,50 +129,105 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const [existing] = await db.query<RowDataPacket[]>(
-      "SELECT id, stock_quantity, reason_for_adjustment FROM materials WHERE code_identifier = ? LIMIT 1",
-      [code]
-    );
+    if (stockInMaterialId && stockQuantity <= 0) {
+      return NextResponse.json(
+        { error: "Stock-in quantity must be greater than zero." },
+        { status: 400 }
+      );
+    }
 
-    if (existing.length > 0) {
+    if (Math.abs(stockQuantity * 1000 - Math.round(stockQuantity * 1000)) > 1e-7) {
+      return NextResponse.json(
+        { error: "Stock quantity must have at most three decimal places." },
+        { status: 400 }
+      );
+    }
+
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [existing] = await conn.query<RowDataPacket[]>(
+        stockInMaterialId
+          ? "SELECT id, material_name, code_identifier, unit_of_measurement, stock_quantity, reason_for_adjustment FROM materials WHERE id = ? LIMIT 1 FOR UPDATE"
+          : "SELECT id, material_name, code_identifier, unit_of_measurement, stock_quantity, reason_for_adjustment FROM materials WHERE code_identifier = ? LIMIT 1 FOR UPDATE",
+        [stockInMaterialId || code]
+      );
       const current = existing[0];
-      const nextQty = Number(current.stock_quantity ?? 0) + stockQuantity;
-      await db.query(
-        `UPDATE materials
-         SET material_name = ?,
-             category = ?,
-             department = ?,
-             stock_quantity = ?,
-             unit_of_measurement = ?,
-             reason_for_adjustment = ?
-         WHERE id = ?`,
-        [
-          name,
-          category,
-          department,
-          nextQty,
-          unit,
-          adjustmentReason || current.reason_for_adjustment || null,
-          current.id,
-        ]
+      if (stockInMaterialId && !current) {
+        await conn.rollback();
+        return NextResponse.json({ error: "Material not found." }, { status: 404 });
+      }
+      const materialId = current ? String(current.id) : crypto.randomUUID();
+      const nextQty = Number(
+        (Number(current?.stock_quantity ?? 0) + stockQuantity).toFixed(3)
       );
-    } else {
-      await db.query(
-        `INSERT INTO materials (
-           id, material_name, code_identifier, category, department,
-           stock_quantity, unit_of_measurement, reason_for_adjustment
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          crypto.randomUUID(),
-          name,
-          code,
-          category,
-          department,
-          stockQuantity,
-          unit,
-          adjustmentReason || null,
-        ]
-      );
+      if (nextQty < 0) {
+        await conn.rollback();
+        return NextResponse.json(
+          { error: "Stock quantity cannot be reduced below zero." },
+          { status: 400 }
+        );
+      }
+
+      if (stockInMaterialId) {
+        await conn.query(
+          `UPDATE materials SET stock_quantity = ?, reason_for_adjustment = ?
+           WHERE id = ?`,
+          [nextQty, adjustmentReason || current.reason_for_adjustment || null, materialId]
+        );
+      } else if (current) {
+        await conn.query(
+          `UPDATE materials
+           SET material_name = ?, category = ?, department = ?, stock_quantity = ?,
+               unit_of_measurement = ?, reason_for_adjustment = ?
+           WHERE id = ?`,
+          [
+            name, category, department, nextQty, unit,
+            adjustmentReason || current.reason_for_adjustment || null,
+            materialId,
+          ]
+        );
+      } else {
+        await conn.query(
+          `INSERT INTO materials (
+             id, material_name, code_identifier, category, department,
+             stock_quantity, unit_of_measurement, reason_for_adjustment
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            materialId, name, code, category, department, nextQty, unit,
+            adjustmentReason || null,
+          ]
+        );
+      }
+
+      if (stockQuantity !== 0) {
+        const reason =
+          stockQuantity > 0
+            ? `Restock${adjustmentReason ? `: ${adjustmentReason}` : ""}`
+            : `Stock adjustment${adjustmentReason ? `: ${adjustmentReason}` : ""}`;
+        await conn.query(
+          `INSERT INTO stock_adjustments (
+             id, material_id, code_identifier, material_name, quantity_delta,
+             resulting_quantity, unit_of_measurement, reason_for_adjustment
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            crypto.randomUUID(),
+            materialId,
+            stockInMaterialId ? current.code_identifier : code,
+            stockInMaterialId ? current.material_name : name,
+            stockQuantity,
+            nextQty,
+            stockInMaterialId ? current.unit_of_measurement : unit,
+            reason,
+          ]
+        );
+      }
+      await conn.commit();
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally {
+      conn.release();
     }
 
     return GET();

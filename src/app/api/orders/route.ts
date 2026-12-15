@@ -2,7 +2,11 @@ import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import type { RowDataPacket } from "mysql2/promise";
 import { db } from "@/lib/db";
+import { consumesStock, consumeProductionStock, PRODUCTION_STATUSES } from "@/lib/production-stock";
+import { InvalidDimensionsError, readOrderDimensions } from "@/lib/order-dimensions";
 import { getSessionUser, logAuditTrail } from "@/lib/audit";
+import { ensureOrderJobCardsTable } from "@/lib/order-job-cards-schema";
+import { ensureCustomerContactSchema } from "@/lib/customer-contact-schema";
 import {
   hydratePlayerLayoutFromCustomJerseyEntries,
   normalizeCustomJerseyEntries,
@@ -19,6 +23,8 @@ interface OrderRow extends RowDataPacket {
   customer_name: string;
   customer_type: string;
   contact_info: string | null;
+  customer_email: string | null;
+  customer_facebook: string | null;
   customer_address: string | null;
   delivery_method: string;
   delivery_address: string | null;
@@ -95,6 +101,7 @@ function formatSizesDisplay(sizeBreakdownRaw: string | null | undefined): string
 
 export async function GET(req: NextRequest) {
   try {
+    await ensureCustomerContactSchema();
     const { searchParams } = new URL(req.url);
     const search = (searchParams.get("search") ?? "").trim().toLowerCase();
     const category = (searchParams.get("category") ?? "All Orders").trim();
@@ -106,7 +113,7 @@ export async function GET(req: NextRequest) {
          id, order_no, order_kind,
          DATE_FORMAT(order_date, '%Y-%m-%d') AS order_date,
          DATE_FORMAT(target_deadline, '%Y-%m-%d') AS target_deadline,
-         is_rush, customer_name, customer_type, contact_info, customer_address,
+         is_rush, customer_name, customer_type, contact_info, customer_email, customer_facebook, customer_address,
          delivery_method, delivery_address, production_status, payment_status,
          grand_total, balance, order_status
        FROM orders
@@ -174,6 +181,8 @@ export async function GET(req: NextRequest) {
       customerName: String(ord.customer_name),
       customerType: String(ord.customer_type),
       contactInfo: ord.contact_info ? String(ord.contact_info) : "",
+      customerEmail: ord.customer_email ? String(ord.customer_email) : "",
+      customerFacebook: ord.customer_facebook ? String(ord.customer_facebook) : "",
       customerAddress: ord.customer_address ? String(ord.customer_address) : "",
       deliveryMethod: String(ord.delivery_method),
       deliveryAddress: ord.delivery_address ? String(ord.delivery_address) : "",
@@ -193,6 +202,10 @@ export async function GET(req: NextRequest) {
           details: i.details ? String(i.details) : "",
           sizes: formatSizesDisplay(i.size_breakdown_json),
           jerseyType: typeof specs.jerseyType === "string" ? specs.jerseyType : "",
+          fabric: typeof specs.fabric === "string" ? specs.fabric : "",
+          setType: typeof specs.setType === "string" ? specs.setType : "",
+          gender: typeof specs.gender === "string" ? specs.gender : "",
+          designType: typeof specs.designType === "string" ? specs.designType : "",
           customization:
             typeof specs.customization === "string" ? specs.customization : "",
           qty: Number(i.qty),
@@ -223,6 +236,8 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    await ensureOrderJobCardsTable();
+    await ensureCustomerContactSchema();
     const body = await req.json();
 
     const orderNo = String(body?.orderNo ?? "").trim().toUpperCase();
@@ -238,14 +253,19 @@ export async function POST(req: NextRequest) {
     const customerType =
       String(body?.customerType ?? "Individual").trim() || "Individual";
     const contactInfo = String(body?.contactInfo ?? "").trim();
+    const customerEmail = String(body?.customerEmail ?? "").trim();
+    const customerFacebook = String(body?.customerFacebook ?? "").trim();
     const customerAddress = String(body?.customerAddress ?? "").trim();
     const deliveryMethod =
       String(body?.deliveryMethod ?? "Store Pickup").trim() || "Store Pickup";
     const deliveryAddress = String(body?.deliveryAddress ?? "").trim();
+    if (contactInfo.length > 160 || customerEmail.length > 255 || customerFacebook.length > 255) {
+      return NextResponse.json({ error: "Contact information is too long." }, { status: 400 });
+    }
 
     if (!orderNo || !customerName) {
       return NextResponse.json(
-        { error: "Order No. at Customer Name ay required." },
+        { error: "Order number and customer name are required." },
         { status: 400 }
       );
     }
@@ -275,6 +295,12 @@ export async function POST(req: NextRequest) {
     const createdBy = String(body?.createdBy ?? "Staff A").trim() || "Staff A";
     const productionStatus =
       String(body?.productionStatus ?? "Pending").trim() || "Pending";
+    if (!PRODUCTION_STATUSES.some((status) => status === productionStatus) || consumesStock(productionStatus)) {
+      return NextResponse.json(
+        { error: "Create the order before starting production. Start each job from its production page." },
+        { status: 400 }
+      );
+    }
     const deliveryStatus =
       String(body?.deliveryStatus ?? "For Pickup").trim() || "For Pickup";
 
@@ -304,7 +330,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           error:
-            "Kumpletuhin ang Jersey Name, Jersey Number, at Size sa bawat Custom Jersey entry.",
+            "Enter the jersey name, jersey number, and size for each custom jersey entry.",
         },
         { status: 400 }
       );
@@ -333,8 +359,13 @@ export async function POST(req: NextRequest) {
 
         const specsObj = {
           jerseyType: typeof it?.jerseyType === "string" ? it.jerseyType : "",
+          fabric: typeof it?.fabric === "string" ? it.fabric.slice(0, 120) : "",
+          setType: typeof it?.setType === "string" ? it.setType.slice(0, 120) : "",
+          gender: typeof it?.gender === "string" ? it.gender.slice(0, 120) : "",
+          designType: typeof it?.designType === "string" ? it.designType.slice(0, 120) : "",
           customization:
             typeof it?.customization === "string" ? it.customization : "",
+          ...readOrderDimensions(it),
         };
 
         const customJerseyEnabled = it?.customJersey === true;
@@ -407,10 +438,14 @@ export async function POST(req: NextRequest) {
     const safeOrderDate = orderDate || new Date().toISOString().slice(0, 10);
     const safeDeadline = targetDeadline || safeOrderDate;
 
-    await db.query(
-      `INSERT INTO orders (
-         id, order_no, order_kind, order_date, target_deadline, is_rush,
-         customer_name, customer_type, contact_info, customer_address,
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      await conn.query(
+        `INSERT INTO orders (
+           id, order_no, order_kind, order_date, target_deadline, is_rush,
+         customer_name, customer_type, contact_info, customer_email, customer_facebook, customer_address,
          delivery_method, delivery_address, design_link, artwork_status,
          approval_status, approval_date, approved_by, proof_version,
          customer_notes, internal_notes, subtotal, extras_amount, rush_fee,
@@ -420,7 +455,7 @@ export async function POST(req: NextRequest) {
          delivery_status, order_status
        ) VALUES (
          ?, ?, ?, ?, ?, ?,
-         ?, ?, ?, ?,
+         ?, ?, ?, ?, ?, ?,
          ?, ?, ?, ?,
          ?, ?, ?, ?,
          ?, ?, ?, ?, ?,
@@ -439,6 +474,8 @@ export async function POST(req: NextRequest) {
         customerName,
         customerType,
         contactInfo || null,
+        customerEmail || null,
+        customerFacebook || null,
         customerAddress || null,
         deliveryMethod,
         deliveryAddress || null,
@@ -471,7 +508,7 @@ export async function POST(req: NextRequest) {
     );
 
     for (const item of normalizedItems) {
-      await db.query(
+      await conn.query(
         `INSERT INTO order_items (
            id, order_id, product_id, design_batch, product_name, service_type,
            details, specs_json, size_breakdown_json, player_list_json, artwork_files_json,
@@ -496,10 +533,11 @@ export async function POST(req: NextRequest) {
         ]
       );
 
-      await db.query(
+      await conn.query(
         `INSERT INTO order_job_cards (
-           id, order_id, order_item_id, design_batch, product_name, qty, production_status
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+           id, order_id, order_item_id, design_batch, product_name, qty, production_status,
+           qc_layout_ok, qc_color_ok, qc_print_ok, qc_finish_ok
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0)`,
         [
           `job-${crypto.randomUUID().slice(0, 10)}`,
           orderId,
@@ -510,10 +548,16 @@ export async function POST(req: NextRequest) {
           productionStatus,
         ]
       );
+
+      // Deduct material inventory at order creation so stock is reserved
+      // when the order is saved, not only when production starts.
+      if (item.productId) {
+        await consumeProductionStock(conn, orderId, item.id, orderNo);
+      }
     }
 
     if (amountPaidNow > 0) {
-      await db.query(
+      await conn.query(
         `INSERT INTO order_payments (
            id, order_id, payment_date, payment_method, amount, notes, created_by
          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -528,6 +572,14 @@ export async function POST(req: NextRequest) {
         ]
       );
     }
+
+    await conn.commit();
+  } catch (error) {
+    await conn.rollback();
+    throw error;
+  } finally {
+    conn.release();
+  }
 
     const sessionUser = await getSessionUser();
     const actor = sessionUser?.displayName || createdBy;
@@ -550,6 +602,8 @@ export async function POST(req: NextRequest) {
       customerName,
       customerType,
       contactInfo,
+      customerEmail,
+      customerFacebook,
       customerAddress,
       deliveryMethod,
       deliveryAddress,
@@ -587,6 +641,10 @@ export async function POST(req: NextRequest) {
         details: i.details || "",
         sizes: formatSizesDisplay(i.sizeBreakdownJson),
         jerseyType: parseJsonSafe<{ jerseyType?: string }>(i.specsJson, {}).jerseyType || "",
+        fabric: parseJsonSafe<{ fabric?: string }>(i.specsJson, {}).fabric || "",
+        setType: parseJsonSafe<{ setType?: string }>(i.specsJson, {}).setType || "",
+        gender: parseJsonSafe<{ gender?: string }>(i.specsJson, {}).gender || "",
+        designType: parseJsonSafe<{ designType?: string }>(i.specsJson, {}).designType || "",
         customization:
           parseJsonSafe<{ customization?: string }>(i.specsJson, {}).customization || "",
         playerList:
@@ -618,12 +676,15 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json(
       {
-        message: `Na-save na ang order ${orderNo} para kay ${customerName}.`,
+        message: `Order ${orderNo} was saved for ${customerName}.`,
         order: createdOrder,
       },
       { status: 201 }
     );
   } catch (err: unknown) {
+    if (err instanceof InvalidDimensionsError) {
+      return NextResponse.json({ error: err.message }, { status: 400 });
+    }
     const e = err as { sqlMessage?: string; message?: string };
     return NextResponse.json(
       { error: e?.sqlMessage || e?.message || "Failed to save order." },

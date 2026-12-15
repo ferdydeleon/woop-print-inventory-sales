@@ -1,7 +1,10 @@
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { getSessionUser, logAuditTrail } from "@/lib/audit";
+import { getSessionUser } from "@/lib/audit";
+import type { PoolConnection } from "mysql2/promise";
+import { ensureProductionStockSchema } from "@/lib/production-stock-schema";
+import { InvalidInventoryBomError, saveInventoryBom } from "@/lib/product-inventory-bom";
 
 interface PriceTierInput {
   minQty?: number;
@@ -13,11 +16,13 @@ interface PriceTierInput {
 interface BomItemInput {
   materialId?: string | null;
   materialName?: string;
+  sizeVariant?: string | null;
   qtyPerUnit?: number;
   unit?: string;
 }
 
 export async function POST(req: NextRequest) {
+  let conn: PoolConnection | undefined;
   try {
     const body = await req.json();
     const categoryId = String(body?.categoryId ?? "").trim();
@@ -51,9 +56,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const id = `prod-${Date.now()}`;
+    const id = `prod-${crypto.randomUUID()}`;
 
-    await db.query(
+    const sessionUser = await getSessionUser();
+    const actor = sessionUser?.displayName || String(body?.user ?? "admin");
+    await ensureProductionStockSchema();
+    conn = await db.getConnection();
+    await conn.beginTransaction();
+    await conn.query(
       `INSERT INTO catalog_products (
         id, category_id, name, code, price_basis, bom_basis,
         default_length_ft, default_width_ft, default_height_ft, base_rate, status
@@ -75,8 +85,8 @@ export async function POST(req: NextRequest) {
 
     for (let i = 0; i < priceTiers.length; i++) {
       const t = priceTiers[i];
-      const tierId = `tier-${Date.now()}-${i}`;
-      await db.query(
+      const tierId = `tier-${crypto.randomUUID()}-${i}`;
+      await conn.query(
         `INSERT INTO product_price_tiers (
           id, product_id, min_qty, max_qty, tier_price, sort_order
         ) VALUES (?, ?, ?, ?, ?, ?)`,
@@ -91,36 +101,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    for (let i = 0; i < bomItems.length; i++) {
-      const b = bomItems[i];
-      const matName = String(b.materialName ?? "").trim();
-      if (!matName) continue;
-      const bomId = `bom-${crypto.randomUUID().slice(0, 8)}-${i}`;
-      await db.query(
-        `INSERT INTO product_bom_items (
-          id, product_id, material_id, material_name, qty_per_unit, unit
-        ) VALUES (?, ?, ?, ?, ?, ?)`,
-        [
-          bomId,
-          id,
-          b.materialId || null,
-          matName,
-          Math.max(0, Number(b.qtyPerUnit) || 0),
-          String(b.unit ?? "pcs").trim() || "pcs",
-        ]
-      );
-    }
-
-    const sessionUser = await getSessionUser();
-    const actor = sessionUser?.displayName || String(body?.user ?? "admin");
-
-    await logAuditTrail({
-      user: actor,
-      action: "Added Product",
-      module: "Catalog & Services",
-      orderOrRecord: `${code} - ${name}`,
-      details: `Category: ${categoryId}, Basis: ${priceBasis}, BOM Basis: ${bomBasis}, Base Rate: ₱${baseRate.toFixed(2)}, Status: ${status}, Tiers: ${priceTiers.length}, BOM Items: ${bomItems.length}`,
-    });
+    const savedBomItems = await saveInventoryBom(conn, id, bomItems);
+    await conn.query(
+      `INSERT INTO audit_trails (id, user_name, action, module, order_or_record, details) VALUES (?, ?, ?, ?, ?, ?)`,
+      [crypto.randomUUID(), actor, "Added Product", "Catalog & Services", `${code} - ${name}`,
+        `Category: ${categoryId}, Basis: ${priceBasis}, BOM Basis: ${bomBasis}, Base Rate: ₱${baseRate.toFixed(2)}, Status: ${status}, Tiers: ${priceTiers.length}, BOM Items: ${bomItems.length}`]
+    );
+    await conn.commit();
 
     return NextResponse.json(
       {
@@ -137,10 +124,15 @@ export async function POST(req: NextRequest) {
           baseRate,
           status,
         },
+        bomItems: savedBomItems,
       },
       { status: 201 }
     );
   } catch (err: unknown) {
+    if (conn) await conn.rollback();
+    if (err instanceof InvalidInventoryBomError) {
+      return NextResponse.json({ error: err.message }, { status: 400 });
+    }
     const e = err as { code?: string; sqlMessage?: string; message?: string };
     if (e?.code === "ER_DUP_ENTRY") {
       return NextResponse.json(
@@ -152,5 +144,7 @@ export async function POST(req: NextRequest) {
       { error: e?.sqlMessage || e?.message || "Failed to add product." },
       { status: 500 }
     );
+  } finally {
+    conn?.release();
   }
 }

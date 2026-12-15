@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import type { RowDataPacket } from "mysql2/promise";
 import { db } from "@/lib/db";
+import { getSessionUser } from "@/lib/audit";
+import crypto from "crypto";
+import { ensureCustomerContactSchema } from "@/lib/customer-contact-schema";
 
 interface OrderAggregateRow extends RowDataPacket {
   id: string;
@@ -9,6 +12,8 @@ interface OrderAggregateRow extends RowDataPacket {
   customer_name: string;
   customer_type: string | null;
   contact_info: string | null;
+  customer_email: string | null;
+  customer_facebook: string | null;
   customer_address: string | null;
   grand_total: string | number;
   balance: string | number;
@@ -24,6 +29,7 @@ interface OrderItemDeptRow extends RowDataPacket {
 
 export async function GET() {
   try {
+    await ensureCustomerContactSchema();
     const [orderRows] = await db.query<OrderAggregateRow[]>(
       `SELECT
          id,
@@ -32,12 +38,15 @@ export async function GET() {
          customer_name,
          customer_type,
          contact_info,
+         customer_email,
+         customer_facebook,
          customer_address,
          grand_total,
          balance,
          payment_status,
          order_status
        FROM orders
+       WHERE order_status <> 'Archived'
        ORDER BY order_date DESC, created_at DESC`
     );
 
@@ -60,6 +69,8 @@ export async function GET() {
         clientName: string;
         customerType: string;
         contactInfo: string;
+        email: string;
+        facebook: string;
         address: string;
         orders: number;
         totalSpent: number;
@@ -83,6 +94,8 @@ export async function GET() {
           customerType:
             String(ord.customer_type || "Individual").trim() || "Individual",
           contactInfo: String(ord.contact_info || "").trim() || "—",
+          email: String(ord.customer_email || "").trim(),
+          facebook: String(ord.customer_facebook || "").trim(),
           address: String(ord.customer_address || "").trim() || "—",
           orders: 0,
           totalSpent: 0,
@@ -158,6 +171,8 @@ export async function GET() {
           clientName: c.clientName,
           customerType: c.customerType,
           contactInfo: c.contactInfo,
+          email: c.email,
+          facebook: c.facebook,
           address: c.address,
           orders: c.orders,
           totalSpent: spent,
@@ -180,19 +195,25 @@ export async function GET() {
 
 export async function PATCH(req: NextRequest) {
   try {
+    await ensureCustomerContactSchema();
     const body = await req.json();
     const originalName = String(body?.originalName ?? "").trim();
     const clientName = String(body?.clientName ?? "").trim();
     const customerType =
       String(body?.customerType ?? "Individual").trim() || "Individual";
     const contactInfo = String(body?.contactInfo ?? "").trim();
+    const email = String(body?.email ?? "").trim();
+    const facebook = String(body?.facebook ?? "").trim();
     const address = String(body?.address ?? "").trim();
 
     if (!originalName || !clientName) {
       return NextResponse.json(
-        { error: "Original Name at Client Name ay kailangan." },
+        { error: "Original name and customer name are required." },
         { status: 400 }
       );
+    }
+    if (contactInfo.length > 160 || email.length > 255 || facebook.length > 255) {
+      return NextResponse.json({ error: "Contact information is too long." }, { status: 400 });
     }
 
     await db.query(
@@ -200,12 +221,16 @@ export async function PATCH(req: NextRequest) {
        SET customer_name = ?,
            customer_type = ?,
            contact_info = ?,
+           customer_email = CASE WHEN ? THEN ? ELSE customer_email END,
+           customer_facebook = CASE WHEN ? THEN ? ELSE customer_facebook END,
            customer_address = ?
        WHERE LOWER(TRIM(customer_name)) = LOWER(TRIM(?))`,
       [
         clientName,
         customerType,
         contactInfo === "—" || !contactInfo ? null : contactInfo,
+        body?.email !== undefined, email || null,
+        body?.facebook !== undefined, facebook || null,
         address === "—" || !address ? null : address,
         originalName,
       ]
@@ -218,5 +243,62 @@ export async function PATCH(req: NextRequest) {
       { error: e?.sqlMessage || e?.message || "Failed to update customer." },
       { status: 500 }
     );
+  }
+}
+
+export async function DELETE(req: NextRequest) {
+  const body = await req.json();
+  const customerId = String(body?.id ?? "").trim();
+  const customerName = String(body?.clientName ?? "").trim();
+  if (!customerId || !customerName) {
+    return NextResponse.json({ error: "Customer ID and name are required." }, { status: 400 });
+  }
+
+  const sessionUser = await getSessionUser();
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [orders] = await conn.query<RowDataPacket[]>(
+      `SELECT id, order_no, order_status FROM orders
+       WHERE LOWER(TRIM(customer_name)) = LOWER(TRIM(?))
+         AND order_status <> 'Archived'
+       FOR UPDATE`,
+      [customerName]
+    );
+    if (!orders.some((order) => String(order.id) === customerId)) {
+      await conn.rollback();
+      return NextResponse.json(
+        { error: "Customer record has changed. Refresh the list and try again." },
+        { status: 409 }
+      );
+    }
+
+    for (const order of orders) {
+      await conn.query(
+        `UPDATE orders SET order_status = 'Archived', archived_at = NOW() WHERE id = ?`,
+        [order.id]
+      );
+      await conn.query(
+        `INSERT INTO archive_logs
+         (id, record_key, source_table, source_id, modules_json, rows_count, archived_by, payload_json)
+         VALUES (?, ?, 'orders', ?, ?, 1, ?, ?)`,
+        [
+          crypto.randomUUID(),
+          order.order_no,
+          order.id,
+          JSON.stringify(["Customers", "Orders"]),
+          sessionUser?.displayName || "admin",
+          JSON.stringify({ previousOrderStatus: order.order_status }),
+        ]
+      );
+    }
+    await conn.commit();
+    return NextResponse.json({ ok: true, archivedOrders: orders.length });
+  } catch (error) {
+    await conn.rollback();
+    console.error("DELETE /api/customers error:", error);
+    return NextResponse.json({ error: "Failed to archive customer orders." }, { status: 500 });
+  } finally {
+    conn.release();
   }
 }

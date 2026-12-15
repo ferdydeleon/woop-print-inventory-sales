@@ -1,8 +1,89 @@
 import { NextRequest, NextResponse } from "next/server";
-import { RowDataPacket } from "mysql2/promise";
+import { ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import crypto from "crypto";
 import { db } from "@/lib/db";
 import { getSessionUser, logAuditTrail } from "@/lib/audit";
+
+export async function PATCH(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
+  try {
+    const { id: materialId } = await context.params;
+    const body = await req.json();
+    const linkId = String(body?.linkId ?? "").trim();
+    const unitPrice =
+      body?.unitPrice === "" || body?.unitPrice == null
+        ? Number.NaN
+        : Number(body.unitPrice);
+    const uom = String(body?.uom ?? "").trim();
+    const notes = String(body?.notes ?? "").trim();
+    if (!linkId || !uom || !Number.isFinite(unitPrice) || unitPrice < 0) {
+      return NextResponse.json(
+        { error: "A material link, unit, and valid non-negative price are required." },
+        { status: 400 }
+      );
+    }
+    const [result] = await db.query<ResultSetHeader>(
+      `UPDATE material_suppliers SET unit_price = ?, uom = ?, notes = ?
+       WHERE id = ? AND material_id = ?`,
+      [unitPrice, uom, notes || null, linkId, materialId]
+    );
+    if (result.affectedRows === 0) {
+      return NextResponse.json({ error: "Material supplier link not found." }, { status: 404 });
+    }
+    const user = await getSessionUser();
+    await logAuditTrail({
+      user: user?.displayName || "admin",
+      action: "Updated Material Supplier",
+      module: "Inventory / Materials",
+      orderOrRecord: `${materialId} -> ${linkId}`,
+      details: `Unit Price: ₱${unitPrice.toFixed(2)}, UOM: ${uom}${notes ? `, Notes: ${notes}` : ""}`,
+    });
+    return NextResponse.json({ ok: true });
+  } catch (err) {
+    const e = err as { sqlMessage?: string; message?: string };
+    return NextResponse.json(
+      { error: e?.sqlMessage || e?.message || "Failed to update supplier pricing." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function DELETE(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
+  try {
+    const { id: materialId } = await context.params;
+    const linkId = String(new URL(req.url).searchParams.get("linkId") ?? "").trim();
+    if (!linkId) {
+      return NextResponse.json({ error: "A material link is required." }, { status: 400 });
+    }
+    const [result] = await db.query<ResultSetHeader>(
+      "DELETE FROM material_suppliers WHERE id = ? AND material_id = ?",
+      [linkId, materialId]
+    );
+    if (result.affectedRows === 0) {
+      return NextResponse.json({ error: "Material supplier link not found." }, { status: 404 });
+    }
+    const user = await getSessionUser();
+    await logAuditTrail({
+      user: user?.displayName || "admin",
+      action: "Removed Material Supplier",
+      module: "Inventory / Materials",
+      orderOrRecord: `${materialId} -> ${linkId}`,
+      details: "Supplier material link removed.",
+    });
+    return NextResponse.json({ ok: true });
+  } catch (err) {
+    const e = err as { sqlMessage?: string; message?: string };
+    return NextResponse.json(
+      { error: e?.sqlMessage || e?.message || "Failed to remove supplier material." },
+      { status: 500 }
+    );
+  }
+}
 
 export async function POST(
   req: NextRequest,
@@ -19,7 +100,7 @@ export async function POST(
 
     if (!materialId || !supplierId) {
       return NextResponse.json(
-        { error: "Pumili muna ng supplier." },
+        { error: "Select a supplier." },
         { status: 400 }
       );
     }

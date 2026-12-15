@@ -30,7 +30,7 @@ type BomBasisValue =
   | "Order quantity (per piece / per job)"
   | "Total area (square feet)";
 type DimensionUomValue = "Inch" | "cm" | "ft" | "m";
-type JerseySizeValue = "" | "XS" | "S" | "M" | "L" | "XL" | "2XL";
+type JerseySizeValue = "" | "XS" | "S" | "M" | "L" | "XL" | "2XL" | "3XL";
 
 const PRICE_BASIS_OPTIONS: { value: PriceUnitValue; label: string }[] = [
   { value: "piece", label: "Per Piece / Per Job" },
@@ -71,87 +71,15 @@ const JERSEY_SIZE_OPTIONS: { value: JerseySizeValue; label: string }[] = [
   { value: "L", label: "L" },
   { value: "XL", label: "XL" },
   { value: "2XL", label: "2XL" },
+  { value: "3XL", label: "3XL" },
 ];
 
-const BOM_MATERIAL_OPTIONS: {
+interface InventoryMaterial {
   id: string;
-  label: string;
-  materialName: string;
-  defaultUnit: string;
-}[] = [
-  {
-    id: "mv9mxbod83466",
-    label: "DTF Film 22x39 Inches (Pieces)",
-    materialName: "DTF Film 22x39 Inches",
-    defaultUnit: "Pieces",
-  },
-  {
-    id: "mv9nlok41n16q",
-    label: "DTF CMYK Ink (ML) (ML)",
-    materialName: "DTF CMYK Ink (ML)",
-    defaultUnit: "ML",
-  },
-  {
-    id: "mv9np0382ajuw",
-    label: "DTF White Ink (ML) (ML)",
-    materialName: "DTF White Ink (ML)",
-    defaultUnit: "ML",
-  },
-  {
-    id: "mv9nuzz89me89",
-    label: "DTF Powder (GRAMS) (Grams)",
-    materialName: "DTF Powder (GRAMS)",
-    defaultUnit: "Grams",
-  },
-  {
-    id: "mvac18uj4qirq",
-    label: "Tarpaulin Media 39in x 164ft (Feet)",
-    materialName: "Tarpaulin Media 39in x 164ft",
-    defaultUnit: "Feet",
-  },
-  {
-    id: "mvac51yujcy7i",
-    label: "Eco Solvent Ink (ml)",
-    materialName: "Eco Solvent Ink",
-    defaultUnit: "ml",
-  },
-  {
-    id: "mvf845ux0lk52",
-    label: "XS — Sublimation Fabric (Pieces)",
-    materialName: "XS — Sublimation Fabric",
-    defaultUnit: "Pieces",
-  },
-  {
-    id: "mvf84oygv6d2n",
-    label: "S — Sublimation Fabric (Pieces)",
-    materialName: "S — Sublimation Fabric",
-    defaultUnit: "Pieces",
-  },
-  {
-    id: "mvf853nmnmxuv",
-    label: "M — Sublimation Fabric (Pieces)",
-    materialName: "M — Sublimation Fabric",
-    defaultUnit: "Pieces",
-  },
-  {
-    id: "mvf85crei56g2",
-    label: "L — Sublimation Fabric (Pieces)",
-    materialName: "L — Sublimation Fabric",
-    defaultUnit: "Pieces",
-  },
-  {
-    id: "mvf866ejqntf7",
-    label: "XL — Sublimation Fabric (Pieces)",
-    materialName: "XL — Sublimation Fabric",
-    defaultUnit: "Pieces",
-  },
-  {
-    id: "mvf8713mqyhhj",
-    label: "2XL — Sublimation Fabric (Pieces)",
-    materialName: "2XL — Sublimation Fabric",
-    defaultUnit: "Pieces",
-  },
-];
+  name: string;
+  code: string;
+  unit: string;
+}
 
 interface PriceTierInputItem {
   id?: string;
@@ -231,7 +159,7 @@ function normalizePriceBasisValue(basis: string): PriceUnitValue {
 }
 
 function normalizeSizeVariant(val: unknown): JerseySizeValue {
-  const allowed: JerseySizeValue[] = ["", "XS", "S", "M", "L", "XL", "2XL"];
+  const allowed: JerseySizeValue[] = ["", "XS", "S", "M", "L", "XL", "2XL", "3XL"];
   return allowed.includes(val as JerseySizeValue) ? (val as JerseySizeValue) : "";
 }
 
@@ -239,6 +167,7 @@ export default function CatalogServicesPage() {
   const [selectedFilter, setSelectedFilter] = useState<CatalogFilterType>("All");
   const [categories, setCategories] = useState<CatalogCategory[]>([]);
   const [products, setProducts] = useState<CatalogProduct[]>([]);
+  const [inventoryMaterials, setInventoryMaterials] = useState<InventoryMaterial[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
@@ -330,12 +259,16 @@ export default function CatalogServicesPage() {
       try {
         setLoading(true);
         setErrorMsg(null);
-        const res = await fetch("/api/catalog", { cache: "no-store" });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || "Failed to load catalog");
+        const [res, materialRes] = await Promise.all([
+          fetch("/api/catalog", { cache: "no-store" }),
+          fetch("/api/materials", { cache: "no-store" }),
+        ]);
+        const [data, materialData] = await Promise.all([res.json(), materialRes.json()]);
+        if (!res.ok || !materialRes.ok) {
+          throw new Error(data.error || materialData.error || "Failed to load catalog or materials.");
         }
         if (!active) return;
+        setInventoryMaterials(materialData.materials);
         setCategories(data.categories ?? []);
         setProducts(data.products ?? []);
         if (data.categories?.length > 0) {
@@ -494,7 +427,7 @@ export default function CatalogServicesPage() {
   };
 
   const handleSelectBomMaterial = (id: string, materialId: string) => {
-    const selected = BOM_MATERIAL_OPTIONS.find((m) => m.id === materialId);
+    const selected = inventoryMaterials.find((m) => m.id === materialId);
     setBomItems((prev) =>
       prev.map((item) => {
         if (item.id !== id) return item;
@@ -506,15 +439,15 @@ export default function CatalogServicesPage() {
             sizeVariant: "",
           };
         }
-        const sizePrefixMatch = selected.materialName.match(
-          /^(XS|S|M|L|XL|2XL)\s—/
+        const sizePrefixMatch = selected.name.match(
+          /^(XS|S|M|L|XL|2XL|3XL)\s—/
         );
         const inferredSize = (sizePrefixMatch?.[1] ?? "") as JerseySizeValue;
         return {
           ...item,
           materialId: selected.id,
-          materialName: selected.materialName,
-          unit: selected.defaultUnit,
+          materialName: selected.name,
+          unit: selected.unit,
           sizeVariant: inferredSize,
         };
       })
@@ -589,6 +522,10 @@ export default function CatalogServicesPage() {
   const handleProductFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!prodName.trim() || !prodCode.trim() || !prodCategoryId) return;
+    if (bomItems.some((item) => !item.materialId || !(Number(item.qtyPerUnit) > 0))) {
+      alert("Select an inventory material and enter a positive quantity for each recipe item.");
+      return;
+    }
     setSubmitting(true);
     try {
       const cleanTiers = priceTiers.map((t, index) => ({
@@ -1257,7 +1194,7 @@ export default function CatalogServicesPage() {
                       BOM / Material Recipe
                     </h4>
                     <p className="mt-0.5 text-[11px] text-slate-500">
-                      Auto-deducts from inventory when sold.
+                      Deducts inventory when production starts. Re-select materials in older recipes.
                     </p>
                   </div>
                   <button
@@ -1292,9 +1229,9 @@ export default function CatalogServicesPage() {
                           className="col-span-5 h-10 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-900"
                         >
                           <option value="">Select Material...</option>
-                          {BOM_MATERIAL_OPTIONS.map((mat) => (
+                          {inventoryMaterials.map((mat) => (
                             <option key={mat.id} value={mat.id}>
-                              {mat.label}
+                              {mat.name} ({mat.code}, {mat.unit})
                             </option>
                           ))}
                         </select>
@@ -1334,9 +1271,7 @@ export default function CatalogServicesPage() {
                         <input
                           type="text"
                           value={item.unit}
-                          onChange={(e) =>
-                            handleUpdateBomItem(item.id, "unit", e.target.value)
-                          }
+                          readOnly
                           placeholder="Pieces"
                           className="col-span-2 h-10 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-center text-[11px] font-medium text-slate-700"
                         />

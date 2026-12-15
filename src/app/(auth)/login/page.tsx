@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   Printer,
@@ -161,6 +162,15 @@ export default function LoginPage() {
 
         <p className="mt-6 text-center text-xs text-slate-400">
           WOOP PRINTS Internal System
+        </p>
+        <p className="mt-3 text-center text-xs text-slate-500">
+          Customer ka ba?{" "}
+          <Link
+            href="/client"
+            className="font-semibold text-blue-700 hover:text-blue-800 hover:underline"
+          >
+            Gumawa ng order dito
+          </Link>
         </p>
       </div>
     </div>

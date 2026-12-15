@@ -1,8 +1,10 @@
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-import type { ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { db } from "@/lib/db";
 import { getSessionUser, logAuditTrail } from "@/lib/audit";
+import { ensureProductionStockSchema } from "@/lib/production-stock-schema";
+import { InvalidInventoryBomError, saveInventoryBom } from "@/lib/product-inventory-bom";
 
 interface ProductLookupRow extends RowDataPacket {
   code: string;
@@ -29,6 +31,7 @@ export async function PUT(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  let conn: PoolConnection | undefined;
   try {
     const { id } = await context.params;
     const body = await req.json();
@@ -61,7 +64,12 @@ export async function PUT(
       );
     }
 
-    const [result] = await db.query<ResultSetHeader>(
+    const sessionUser = await getSessionUser();
+    const actor = sessionUser?.displayName || String(body?.user ?? "admin");
+    await ensureProductionStockSchema();
+    conn = await db.getConnection();
+    await conn.beginTransaction();
+    const [result] = await conn.query<ResultSetHeader>(
       `UPDATE catalog_products
        SET category_id = ?,
            name = ?,
@@ -90,11 +98,12 @@ export async function PUT(
     );
 
     if (result.affectedRows === 0) {
+      await conn.rollback();
       return NextResponse.json({ error: "Product not found." }, { status: 404 });
     }
 
     // Replace price tiers cleanly and collect saved rows
-    await db.query(`DELETE FROM product_price_tiers WHERE product_id = ?`, [id]);
+    await conn.query(`DELETE FROM product_price_tiers WHERE product_id = ?`, [id]);
 
     const savedTiers: Array<{
       id: string;
@@ -115,7 +124,7 @@ export async function PUT(
       const tierPrice = Math.max(0, Number(t.tierPrice) || 0);
       const sortOrder = Number(t.sortOrder ?? i);
 
-      await db.query(
+      await conn.query(
         `INSERT INTO product_price_tiers (
           id, product_id, min_qty, max_qty, tier_price, sort_order
         ) VALUES (?, ?, ?, ?, ?, ?)`,
@@ -131,72 +140,14 @@ export async function PUT(
       });
     }
 
-    // Replace BOM items cleanly, verify foreign key, and save size_variant
-    await db.query(`DELETE FROM product_bom_items WHERE product_id = ?`, [id]);
-
-    const savedBomItems: Array<{
-      id: string;
-      materialId: string | null;
-      materialName: string;
-      sizeVariant: string;
-      qtyPerUnit: number;
-      unit: string;
-    }> = [];
-
-    for (let i = 0; i < bomItems.length; i++) {
-      const b = bomItems[i];
-      let validMaterialId: string | null = null;
-      let dbMaterialName: string | null = null;
-
-      if (b.materialId) {
-        const [matRows] = await db.query<RowDataPacket[]>(
-          `SELECT id, name FROM inventory_materials WHERE id = ? LIMIT 1`,
-          [String(b.materialId).trim()]
-        );
-        if (matRows.length > 0) {
-          validMaterialId = String(matRows[0].id);
-          dbMaterialName = String(matRows[0].name ?? "").trim();
-        }
-      }
-
-      const matName = String(b.materialName ?? "").trim() || dbMaterialName || "";
-      if (!matName) continue;
-
-      const sizeVariant =
-        typeof b.sizeVariant === "string" && b.sizeVariant.trim() !== ""
-          ? b.sizeVariant.trim()
-          : null;
-      const qtyPerUnit = Math.max(0, Number(b.qtyPerUnit) || 0);
-      const unit = String(b.unit ?? "Pieces").trim() || "Pieces";
-      const bomId = `bom-${crypto.randomUUID().slice(0, 8)}-${i}`;
-
-      await db.query(
-        `INSERT INTO product_bom_items (
-          id, product_id, material_id, material_name, size_variant, qty_per_unit, unit
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [bomId, id, validMaterialId, matName, sizeVariant, qtyPerUnit, unit]
-      );
-
-      savedBomItems.push({
-        id: bomId,
-        materialId: validMaterialId,
-        materialName: matName,
-        sizeVariant: sizeVariant ?? "",
-        qtyPerUnit,
-        unit,
-      });
-    }
-
-    const sessionUser = await getSessionUser();
-    const actor = sessionUser?.displayName || String(body?.user ?? "admin");
-
-    await logAuditTrail({
-      user: actor,
-      action: "Updated Product",
-      module: "Catalog & Services",
-      orderOrRecord: `${code} - ${name}`,
-      details: `Category: ${categoryId}, Basis: ${priceBasis}, Base Rate: ₱${baseRate.toFixed(2)}, Status: ${status}, Tiers: ${savedTiers.length}, BOM Items: ${savedBomItems.length}`,
-    });
+    await conn.query(`DELETE FROM product_bom_items WHERE product_id = ?`, [id]);
+    const savedBomItems = await saveInventoryBom(conn, id, bomItems);
+    await conn.query(
+      `INSERT INTO audit_trails (id, user_name, action, module, order_or_record, details) VALUES (?, ?, ?, ?, ?, ?)`,
+      [crypto.randomUUID(), actor, "Updated Product", "Catalog & Services", `${code} - ${name}`,
+        `Category: ${categoryId}, Basis: ${priceBasis}, Base Rate: ₱${baseRate.toFixed(2)}, Status: ${status}, Tiers: ${savedTiers.length}, BOM Items: ${savedBomItems.length}`]
+    );
+    await conn.commit();
 
     return NextResponse.json({
       product: {
@@ -216,6 +167,10 @@ export async function PUT(
       bomItems: savedBomItems,
     });
   } catch (err: unknown) {
+    if (conn) await conn.rollback();
+    if (err instanceof InvalidInventoryBomError) {
+      return NextResponse.json({ error: err.message }, { status: 400 });
+    }
     const e = err as { code?: string; sqlMessage?: string; message?: string };
     if (e?.code === "ER_DUP_ENTRY") {
       return NextResponse.json(
@@ -227,6 +182,8 @@ export async function PUT(
       { error: e?.sqlMessage || e?.message || "Failed to update product." },
       { status: 500 }
     );
+  } finally {
+    conn?.release();
   }
 }
 

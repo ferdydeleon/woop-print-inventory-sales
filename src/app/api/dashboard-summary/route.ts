@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import type { RowDataPacket } from "mysql2/promise";
 import { db } from "@/lib/db";
+import { ensureOrderJobCardsTable } from "@/lib/order-job-cards-schema";
 
 interface SalesSummaryRow extends RowDataPacket {
   today_sales: string | number;
@@ -37,6 +38,7 @@ const LOW_STOCK_THRESHOLD = 5;
 
 export async function GET() {
   try {
+    await ensureOrderJobCardsTable();
     const [
       [salesRows],
       [balanceRows],

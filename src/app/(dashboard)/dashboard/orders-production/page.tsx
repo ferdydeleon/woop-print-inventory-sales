@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Plus,
   Search,
@@ -19,15 +19,21 @@ import {
   Square,
   ClipboardList,
   UserCheck,
-  Package,
   Palette,
   Wallet,
+  Settings,
   Settings2,
   Sparkles,
   CheckCircle2,
   Clock,
   AlertCircle,
   ImagePlus,
+  ChevronDown,
+  ChevronUp,
+  Shirt,
+  Copy,
+  Tag,
+  Users,
 } from "lucide-react";
 import {
   createEmptyPlayerLayout,
@@ -41,8 +47,11 @@ import {
   normalizeCustomJerseyEntries,
   type CustomJerseyEntry,
 } from "@/lib/custom-jersey";
+import { parsePlayerListCsv } from "@/lib/player-list-csv";
+import { filterOrdersByStatusAndType, type OrderTypeFilter } from "@/lib/order-list-filters";
 
 type OrderKind = "combined" | "per_piece" | "prints";
+type OrderItemTab = "specifications" | "artwork" | "pricing" | "notes" | "production";
 type OrderStatus = "Active" | "Cancelled" | "Archived";
 
 const MAX_ARTWORK_IMAGE_BYTES = 500 * 1024;
@@ -178,7 +187,7 @@ const JERSEY_TYPE_OPTIONS = [
   "Reversible Jersey",
 ] as const;
 
-const SIZE_KEYS = ["XS", "S", "M", "L", "XL", "2XL"] as const;
+const SIZE_KEYS = ["XS", "S", "M", "L", "XL", "2XL", "3XL"] as const;
 type SizeKey = (typeof SIZE_KEYS)[number];
 
 interface CatalogProductOption {
@@ -194,12 +203,18 @@ interface CustomerOption {
   clientName: string;
   customerType: string;
   contactInfo: string;
+  email: string;
+  facebook: string;
   address: string;
 }
 
 interface JerseyDetailsDraft {
   enabled: boolean;
   jerseyType: string;
+  fabric: string;
+  setType: string;
+  gender: string;
+  designType: string;
   playerListLink: string;
   playerListFileName: string;
   sizes: Record<SizeKey, string>;
@@ -217,6 +232,9 @@ interface OrderLineItemDraft {
   productName: string;
   serviceType: string;
   details: string;
+  length: string;
+  width: string;
+  dimensionUnit: string;
   qty: string;
   rate: string;
   artworkImage?: string;
@@ -230,11 +248,18 @@ interface OrderLineItemRecord {
   productName: string;
   serviceType: string;
   details: string;
+  length?: number | null;
+  width?: number | null;
+  dimensionUnit?: string;
   qty: number;
   rate: number;
   lineTotal: number;
   sizes?: string;
   jerseyType?: string;
+  fabric?: string;
+  setType?: string;
+  gender?: string;
+  designType?: string;
   dimensions?: string;
   customization?: string;
   materialsBom?: string;
@@ -299,6 +324,8 @@ interface OrderRecord {
   customerName: string;
   customerType: string;
   contactInfo: string;
+  customerEmail?: string;
+  customerFacebook?: string;
   customerAddress: string;
   deliveryMethod: string;
   deliveryAddress: string;
@@ -336,6 +363,7 @@ interface OrderRecord {
 interface SubmitFeedback {
   type: "success" | "error";
   message: string;
+  code?: string;
 }
 
 function escapeHtml(value: string | undefined | null): string {
@@ -420,7 +448,7 @@ function getDesignBatchLetter(index: number): string {
 async function prepareArtworkImage(file: File): Promise<File> {
   if (file.size <= MAX_ARTWORK_IMAGE_BYTES) return file;
   if (file.size > MAX_ARTWORK_SOURCE_BYTES) {
-    throw new Error("Ang original image ay lagpas sa 12 MB. Pumili ng mas maliit.");
+    throw new Error("The original image exceeds 12 MB. Please choose a smaller file.");
   }
 
   const bitmap = await createImageBitmap(file);
@@ -433,7 +461,7 @@ async function prepareArtworkImage(file: File): Promise<File> {
       canvas.height = Math.max(1, Math.round(bitmap.height * scale));
       const context = canvas.getContext("2d");
       if (!context) {
-        throw new Error("Hindi ma-compress ang image sa browser na ito.");
+        throw new Error("This browser cannot compress the image.");
       }
       context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
 
@@ -442,7 +470,7 @@ async function prepareArtworkImage(file: File): Promise<File> {
         canvas.toBlob(resolve, "image/webp", quality)
       );
       if (!blob) {
-        throw new Error("Hindi ma-compress ang napiling image.");
+        throw new Error("The selected image could not be compressed.");
       }
       if (blob.size <= MAX_ARTWORK_IMAGE_BYTES) {
         const extension = blob.type === "image/webp" ? "webp" : "png";
@@ -457,7 +485,7 @@ async function prepareArtworkImage(file: File): Promise<File> {
     }
 
     throw new Error(
-      "Hindi mapaliit ang image sa 500 KB. Pumili ng mas maliit na file."
+      "The image could not be reduced below 500 KB. Please choose a smaller file."
     );
   } finally {
     bitmap.close();
@@ -471,10 +499,10 @@ function readFileAsDataUrl(file: File): Promise<string> {
       if (typeof reader.result === "string") {
         resolve(reader.result);
       } else {
-        reject(new Error("Hindi mabasa ang napiling image."));
+        reject(new Error("The selected image could not be read."));
       }
     };
-    reader.onerror = () => reject(new Error("Hindi mabasa ang napiling image."));
+    reader.onerror = () => reject(new Error("The selected image could not be read."));
     reader.readAsDataURL(file);
   });
 }
@@ -502,6 +530,7 @@ function normalizeSizeToken(rawKey: string): SizeKey | null {
   if (cleaned === "L" || cleaned === "SL") return "L";
   if (cleaned === "XL" || cleaned === "X") return "XL";
   if (cleaned === "2XL" || cleaned === "XXL") return "2XL";
+  if (cleaned === "3XL" || cleaned === "XXXL") return "3XL";
   return null;
 }
 
@@ -516,6 +545,7 @@ function formatJerseySizesSummary(
     L: 0,
     XL: 0,
     "2XL": 0,
+    "3XL": 0,
   };
 
   for (const [key, val] of Object.entries(sizes)) {
@@ -535,6 +565,10 @@ function createEmptyJerseyDetails(enabled = false): JerseyDetailsDraft {
   return {
     enabled,
     jerseyType: "Full Sublimation",
+    fabric: "",
+    setType: "",
+    gender: "",
+    designType: "",
     playerListLink: "",
     playerListFileName: "",
     sizes: {
@@ -544,6 +578,7 @@ function createEmptyJerseyDetails(enabled = false): JerseyDetailsDraft {
       L: "0",
       XL: "0",
       "2XL": "0",
+      "3XL": "0",
     },
     customName: false,
     customNumber: false,
@@ -577,6 +612,10 @@ function normalizeJerseyDetails(
     enabled:
       typeof raw.enabled === "boolean" ? raw.enabled : fallbackEnabled,
     jerseyType: raw.jerseyType || base.jerseyType,
+    fabric: raw.fabric ?? "",
+    setType: raw.setType ?? "",
+    gender: raw.gender ?? "",
+    designType: raw.designType ?? "",
     playerListLink: raw.playerListLink ?? "",
     playerListFileName: raw.playerListFileName ?? "",
     sizes: mergedSizes,
@@ -590,9 +629,13 @@ function normalizeJerseyDetails(
   };
 }
 
+function createDraftId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 function createEmptyCustomJerseyEntry(): CustomJerseyEntry {
   return {
-    id: `custom-jersey-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    id: createDraftId("custom-jersey"),
     jerseyName: "",
     jerseyNumber: "",
     size: "",
@@ -607,6 +650,9 @@ function createEmptyItem(index = 1, seed = "init"): OrderLineItemDraft {
     productName: "",
     serviceType: "",
     details: "",
+    length: "",
+    width: "",
+    dimensionUnit: "ft",
     qty: "1",
     rate: "0",
     artworkImage: "",
@@ -665,21 +711,22 @@ export default function OrdersProductionPage() {
   // Filters
   const [searchQuery, setSearchQuery] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("All Orders");
+  const [productionStatusFilter, setProductionStatusFilter] = useState("");
+  const [orderTypeFilter, setOrderTypeFilter] = useState<OrderTypeFilter>("all");
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
 
   // Create Order modal kind
   const [activeKind, setActiveKind] = useState<OrderKind | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [editingOrderId, setEditingOrderId] = useState<string | null>(null);
+  const orderDrafts = useRef(new Map<string, () => void>());
 
-  // Action Modals: View | Jobs | Payments | Document
+  // Action Modals: View | Jobs | Payments
   const [selectedOrder, setSelectedOrder] = useState<OrderRecord | null>(null);
   const [activeActionModal, setActiveActionModal] = useState<
-    null | "view" | "jobs" | "payments" | "document"
+    null | "view" | "jobs" | "payments"
   >(null);
-  const [documentType, setDocumentType] = useState<"receipt" | "invoice">(
-    "receipt"
-  );
 
   // Jobs modal local state
   const [selectedJobId, setSelectedJobId] = useState<string>("");
@@ -725,9 +772,12 @@ export default function OrdersProductionPage() {
     "existing"
   );
   const [selectedCustomerId, setSelectedCustomerId] = useState("");
+  const [customerSearch, setCustomerSearch] = useState("");
   const [customerName, setCustomerName] = useState("");
   const [customerType, setCustomerType] = useState("Individual");
   const [contactInfo, setContactInfo] = useState("");
+  const [customerEmail, setCustomerEmail] = useState("");
+  const [customerFacebook, setCustomerFacebook] = useState("");
   const [customerAddress, setCustomerAddress] = useState("");
   const [deliveryMethod, setDeliveryMethod] = useState<string>("Store Pickup");
   const [deliveryAddress, setDeliveryAddress] = useState("");
@@ -736,6 +786,14 @@ export default function OrdersProductionPage() {
   const [items, setItems] = useState<OrderLineItemDraft[]>([
     createEmptyItem(1, "init"),
   ]);
+  const [expandedItemId, setExpandedItemId] = useState<string | null>(null);
+  const [itemTabs, setItemTabs] = useState<Record<string, OrderItemTab>>({});
+  const [playerPages, setPlayerPages] = useState<Record<string, number>>({});
+  const [csvFeedback, setCsvFeedback] = useState<{
+    itemId: string;
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
 
   // Section D — Artwork & Notes
   const [designLink, setDesignLink] = useState("");
@@ -834,7 +892,7 @@ export default function OrdersProductionPage() {
         const res = await fetch("/api/customers", { cache: "no-store" });
         const data = await res.json();
         if (!res.ok) {
-          throw new Error(data.error || "Hindi ma-load ang customer list.");
+          throw new Error(data.error || "Could not load the customer list.");
         }
         if (active) {
           setCustomers(Array.isArray(data.customers) ? data.customers : []);
@@ -846,7 +904,7 @@ export default function OrdersProductionPage() {
             message:
               error instanceof Error
                 ? error.message
-                : "May error habang kinukuha ang customer list.",
+                : "An error occurred while loading the customer list.",
           });
         }
       } finally {
@@ -859,6 +917,16 @@ export default function OrdersProductionPage() {
       active = false;
     };
   }, []);
+
+  const suggestedCustomers = useMemo(() => {
+    const q = customerName.trim().toLowerCase();
+    if (!q) return [];
+    return customers.filter((c) =>
+      [c.clientName, c.contactInfo, c.email, c.facebook, c.address].some(
+        (v) => (v || "").toLowerCase().includes(q)
+      )
+    );
+  }, [customers, customerName]);
 
   const syncOrderIntoList = (updated: OrderRecord) => {
     setOrders((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
@@ -969,25 +1037,39 @@ export default function OrdersProductionPage() {
     try {
       const res = await fetch(`/api/orders/${order.id}`, { cache: "no-store" });
       const data = await res.json();
-      if (res.ok && data.order) {
-        const fullOrder: OrderRecord = data.order;
-        syncOrderIntoList(fullOrder);
+      if (!res.ok || !data.order) {
+        throw new Error(data.error || "Could not load order details.");
+      }
 
-        if (modalMode === "jobs") {
-          const freshJobs = buildJobCardsFromOrder(fullOrder);
-          const matched =
-            freshJobs.find((j) => j.id === selectedJobId) || freshJobs[0];
-          if (matched) {
-            applyJobCardToForm(matched, fullOrder);
-          }
+      const fullOrder: OrderRecord = data.order;
+      syncOrderIntoList(fullOrder);
+
+      if (modalMode === "payments") {
+        setPayAmount(String(Math.max(0, Number(fullOrder.balance) || 0)));
+        setPayMethod(fullOrder.paymentMethod || "Cash");
+      }
+
+      if (modalMode === "jobs") {
+        const freshJobs = buildJobCardsFromOrder(fullOrder);
+        const matched =
+          freshJobs.find((j) => j.id === selectedJobId) || freshJobs[0];
+        if (matched) {
+          applyJobCardToForm(matched, fullOrder);
         }
       }
-    } catch {
-      // Keep optimistic order if detail fetch fails
+    } catch (error: unknown) {
+      setSubmitFeedback({
+        type: "error",
+        message:
+          error instanceof Error
+            ? error.message
+            : "An error occurred while loading order details.",
+      });
     }
   };
 
   const handleSelectJobCard = (job: JobCardRecord) => {
+    setSubmitFeedback(null);
     applyJobCardToForm(job, selectedOrder || undefined);
   };
 
@@ -1004,7 +1086,7 @@ export default function OrdersProductionPage() {
     if (!selectedOrder || !selectedOrderItemId) {
       setSubmitFeedback({
         type: "error",
-        message: "Pumili muna ng design/job item bago mag-upload ng image.",
+        message: "Select a design/job item before uploading an image.",
       });
       return;
     }
@@ -1030,20 +1112,20 @@ export default function OrdersProductionPage() {
       });
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || "Hindi na-save ang design image.");
+        throw new Error(data.error || "The design image could not be saved.");
       }
       if (!data.order) {
-        throw new Error("Walang order response mula sa server pagkatapos mag-save.");
+        throw new Error("The server did not return the saved order.");
       }
 
       syncOrderIntoList(data.order);
       setJobArtworkImage(artworkImage);
       setSubmitFeedback({
         type: "success",
-        message: `${data.message || "Na-save na ang design image."}${
+        message: `${data.message || "The design image was saved."}${
           preparedFile
             ? ` (${(preparedFile.size / 1024).toFixed(1)} KB${
-                file && preparedFile.size < file.size ? ", na-compress" : ""
+                file && preparedFile.size < file.size ? ", compressed" : ""
               })`
             : ""
         }`,
@@ -1054,7 +1136,7 @@ export default function OrdersProductionPage() {
         message:
           err instanceof Error
             ? err.message
-            : "May error habang sine-save ang design image.",
+            : "An error occurred while saving the design image.",
       });
     } finally {
       setSubmitting(false);
@@ -1066,14 +1148,14 @@ export default function OrdersProductionPage() {
     if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
       setSubmitFeedback({
         type: "error",
-        message: "PNG, JPG, o WEBP image lang ang puwedeng i-upload.",
+        message: "Only PNG, JPG, or WEBP images can be uploaded.",
       });
       return;
     }
     if (file.size > MAX_ARTWORK_SOURCE_BYTES) {
       setSubmitFeedback({
         type: "error",
-        message: "Ang original image ay lagpas sa 12 MB. Pumili ng mas maliit.",
+        message: "The original image exceeds 12 MB. Please choose a smaller file.",
       });
       return;
     }
@@ -1097,7 +1179,7 @@ export default function OrdersProductionPage() {
       setSubmitFeedback({
         type: "error",
         message:
-          "Paki-check muna ang lahat ng QC items bago i-set sa Ready ang production status.",
+          "Complete all QC checks before setting the production status to Ready.",
       });
       return;
     }
@@ -1138,6 +1220,7 @@ export default function OrdersProductionPage() {
         setSubmitFeedback({
           type: "error",
           message: data.error || "Failed to save production details.",
+          code: data.code,
         });
         return;
       }
@@ -1155,12 +1238,49 @@ export default function OrdersProductionPage() {
         type: "success",
         message:
           data.message ||
-          `Na-save na ang Job Card (${selectedDesignLabel}) para sa ${selectedOrder.orderNo}.`,
+          `Job Card (${selectedDesignLabel}) saved for ${selectedOrder.orderNo}.`,
       });
     } catch {
       setSubmitFeedback({
         type: "error",
-        message: "May error habang sine-save ang production details.",
+        message: "An error occurred while saving the production details.",
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleReconcileProductionStock = async () => {
+    if (!selectedOrder || !selectedJobId || !selectedOrderItemId) return;
+    const notes = window.prompt(
+      "After reconciling stock manually in Materials Inventory, describe the adjustments made. This will not change stock automatically."
+    );
+    if (notes === null) return;
+    if (!notes.trim()) {
+      setSubmitFeedback({ type: "error", message: "Enter reconciliation notes.", code: "LEGACY_RECONCILIATION_REQUIRED" });
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await fetch(`/api/orders/${selectedOrder.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "reconcile_production_stock",
+          jobId: selectedJobId,
+          orderItemId: selectedOrderItemId,
+          notes: notes.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to reconcile production stock.");
+      if (data.order) syncOrderIntoList(data.order);
+      setSubmitFeedback({ type: "success", message: data.message });
+    } catch (error) {
+      setSubmitFeedback({
+        type: "error",
+        message: error instanceof Error ? error.message : "Failed to reconcile production stock.",
+        code: "LEGACY_RECONCILIATION_REQUIRED",
       });
     } finally {
       setSubmitting(false);
@@ -1175,7 +1295,7 @@ export default function OrdersProductionPage() {
     if (!printWindow) {
       setSubmitFeedback({
         type: "error",
-        message: "I-allow ang pop-ups / new tab para mabuksan ang Job Card.",
+        message: "Allow pop-ups or new tabs to open the Job Card.",
       });
       return;
     }
@@ -1798,7 +1918,7 @@ export default function OrdersProductionPage() {
     if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
       setSubmitFeedback({
         type: "error",
-        message: "Ilagay ang valid na payment amount.",
+        message: "Enter a valid payment amount.",
       });
       return;
     }
@@ -1834,12 +1954,12 @@ export default function OrdersProductionPage() {
         type: "success",
         message:
           data.message ||
-          `Na-save na ang payment na ${formatPeso(numericAmount)} para sa ${selectedOrder.orderNo}.`,
+          `Payment of ${formatPeso(numericAmount)} recorded for ${selectedOrder.orderNo}.`,
       });
     } catch {
       setSubmitFeedback({
         type: "error",
-        message: "May error habang sine-save ang payment.",
+        message: "An error occurred while saving the payment.",
       });
     } finally {
       setSubmitting(false);
@@ -1849,7 +1969,7 @@ export default function OrdersProductionPage() {
   const handleCancelOrder = async (ord: OrderRecord) => {
     if (ord.orderStatus === "Cancelled") return;
     const confirmed = window.confirm(
-      `I-cancel ang order ${ord.orderNo} (${ord.customerName})? Ma-lock ang order na ito.`
+      `Cancel order ${ord.orderNo} (${ord.customerName})? This order will be locked.`
     );
     if (!confirmed) return;
 
@@ -1875,7 +1995,7 @@ export default function OrdersProductionPage() {
       setSubmitFeedback({
         type: "success",
         message:
-          data.message || `Na-cancel at na-lock na ang order ${ord.orderNo}.`,
+          data.message || `Order ${ord.orderNo} was cancelled and locked.`,
       });
     } finally {
       setSubmitting(false);
@@ -1884,7 +2004,7 @@ export default function OrdersProductionPage() {
 
   const handleArchiveOrder = async (ord: OrderRecord) => {
     const confirmed = window.confirm(
-      `I-archive ang order ${ord.orderNo} (${ord.customerName})?`
+      `Archive order ${ord.orderNo} (${ord.customerName})?`
     );
     if (!confirmed) return;
 
@@ -1909,7 +2029,7 @@ export default function OrdersProductionPage() {
       }
       setSubmitFeedback({
         type: "success",
-        message: data.message || `Na-archive na ang order ${ord.orderNo}.`,
+        message: data.message || `Order ${ord.orderNo} was archived.`,
       });
     } finally {
       setSubmitting(false);
@@ -1920,18 +2040,139 @@ export default function OrdersProductionPage() {
     ord: OrderRecord,
     docType: "receipt" | "invoice"
   ) => {
-    setSelectedOrder(ord);
-    setDocumentType(docType);
-    setActiveActionModal("document");
+    const printWindow = window.open("", "_blank");
+    if (!printWindow) {
+      setSubmitFeedback({
+        type: "error",
+        message: "Allow pop-ups or new tabs to open the document.",
+      });
+      return;
+    }
 
     try {
       const res = await fetch(`/api/orders/${ord.id}`, { cache: "no-store" });
       const data = await res.json();
-      if (res.ok && data.order) {
-        syncOrderIntoList(data.order);
+      if (!res.ok || !data.order) {
+        throw new Error(data.error || "Could not load the order document.");
       }
-    } catch {
-      // Keep current order
+      const order = data.order as OrderRecord;
+      syncOrderIntoList(order);
+
+      const title = docType === "invoice" ? "INVOICE" : "DELIVERY RECEIPT";
+      const itemRows = order.items
+        .map(
+          (item) => `
+            <tr>
+              <td>${escapeHtml(item.designBatch)} — ${escapeHtml(item.productName)}</td>
+              <td>${escapeHtml(item.serviceType || "—")}</td>
+              <td class="number">${Number(item.qty)}</td>
+              <td class="number">${formatPeso(item.rate)}</td>
+              <td class="number">${formatPeso(item.lineTotal)}</td>
+            </tr>`
+        )
+        .join("");
+      const paymentRows = (order.payments || [])
+        .map(
+          (payment) => `
+            <tr>
+              <td>${escapeHtml(payment.paymentDate)}</td>
+              <td>${escapeHtml(payment.paymentMethod)}</td>
+              <td>${escapeHtml(payment.notes || "—")}</td>
+              <td class="number">${formatPeso(payment.amount)}</td>
+            </tr>`
+        )
+        .join("");
+      const totals =
+        docType === "invoice"
+          ? `
+              <div><span>Subtotal</span><strong>${formatPeso(order.subtotal ?? order.grandTotal)}</strong></div>
+              <div><span>Extras</span><strong>${formatPeso(order.extrasAmount || 0)}</strong></div>
+              <div><span>Rush Fee</span><strong>${formatPeso(order.rushFee || 0)}</strong></div>
+              <div><span>Delivery Fee</span><strong>${formatPeso(order.deliveryFee || 0)}</strong></div>
+              <div><span>Discount</span><strong>-${formatPeso(order.discountAmount || 0)}</strong></div>
+              <div class="grand-total"><span>Grand Total</span><strong>${formatPeso(order.grandTotal)}</strong></div>
+              <div><span>Total Paid</span><strong>${formatPeso(order.totalPaid || 0)}</strong></div>
+              <div class="balance"><span>Balance</span><strong>${formatPeso(order.balance)}</strong></div>`
+          : `
+              <div class="grand-total"><span>Total</span><strong>${formatPeso(order.grandTotal)}</strong></div>
+              <div><span>Paid</span><strong>${formatPeso(order.totalPaid || 0)}</strong></div>
+              <div class="balance"><span>Balance</span><strong>${formatPeso(order.balance)}</strong></div>`;
+
+      printWindow.document.open();
+      printWindow.document.write(`<!doctype html>
+        <html lang="en">
+          <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <title>${title} · ${escapeHtml(order.orderNo)}</title>
+            <style>
+              * { box-sizing: border-box; }
+              body { margin: 0; padding: 28px; color: #0f172a; font: 13px Arial, sans-serif; }
+              .toolbar { max-width: 800px; margin: 0 auto 16px; text-align: right; }
+              .toolbar button { padding: 9px 16px; border: 0; border-radius: 6px; background: #0f172a; color: white; font-weight: 700; cursor: pointer; }
+              .sheet { max-width: 800px; margin: 0 auto; border: 1px solid #cbd5e1; padding: 30px; }
+              header { display: flex; justify-content: space-between; gap: 20px; border-bottom: 2px solid #0f172a; padding-bottom: 18px; }
+              h1, h2, p { margin: 0; }
+              h1 { font-size: 19px; }
+              .muted { margin-top: 5px; color: #64748b; font-size: 11px; }
+              .doc-title { text-align: right; font-size: 20px; font-weight: 800; }
+              .meta { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 24px; padding: 18px 0; }
+              .meta strong { display: inline-block; min-width: 100px; }
+              h2 { margin: 18px 0 8px; font-size: 13px; }
+              table { width: 100%; border-collapse: collapse; }
+              th, td { padding: 8px; border: 1px solid #cbd5e1; text-align: left; vertical-align: top; }
+              th { background: #f1f5f9; font-size: 11px; }
+              .number { text-align: right; white-space: nowrap; }
+              .totals { width: min(100%, 340px); margin: 16px 0 0 auto; }
+              .totals div { display: flex; justify-content: space-between; gap: 20px; padding: 4px 0; }
+              .grand-total { border-top: 1px solid #94a3b8; margin-top: 5px; padding-top: 9px !important; font-size: 15px; }
+              .balance { font-size: 14px; font-weight: 800; }
+              .signoff { display: flex; justify-content: space-between; gap: 40px; margin-top: 52px; }
+              .signoff span { width: 45%; border-top: 1px solid #64748b; padding-top: 7px; text-align: center; }
+              @media print { body { padding: 0; } .toolbar { display: none; } .sheet { border: 0; padding: 0; } }
+              @media (max-width: 600px) { body { padding: 12px; } .sheet { padding: 16px; } header { flex-direction: column; } .doc-title { text-align: left; } }
+            </style>
+          </head>
+          <body>
+            <div class="toolbar"><button onclick="window.print()">Print ${title}</button></div>
+            <main class="sheet">
+              <header>
+                <div><h1>WOOP PRINTS</h1><p class="muted">Order and payment record</p></div>
+                <div class="doc-title">${title}<p class="muted">${escapeHtml(order.orderNo)}</p></div>
+              </header>
+              <section class="meta">
+                <div><strong>Customer</strong>${escapeHtml(order.customerName)} (${escapeHtml(order.customerType)})</div>
+                <div><strong>Order Date</strong>${escapeHtml(formatReadableDate(order.orderDate))}</div>
+                <div><strong>Contact</strong>${escapeHtml(order.contactInfo || "—")}</div>
+                <div><strong>Deadline</strong>${escapeHtml(formatReadableDate(order.targetDeadline))}</div>
+                <div><strong>Address</strong>${escapeHtml(order.customerAddress || "—")}</div>
+                <div><strong>Delivery</strong>${escapeHtml(order.deliveryMethod)} · ${escapeHtml(order.deliveryStatus || "For Pickup")}</div>
+              </section>
+              <h2>Order Items</h2>
+              <table>
+                <thead><tr><th>Design / Product</th><th>Service</th><th class="number">Qty</th><th class="number">Rate</th><th class="number">Total</th></tr></thead>
+                <tbody>${itemRows || '<tr><td colspan="5">No order items.</td></tr>'}</tbody>
+              </table>
+              <section class="totals">${totals}</section>
+              <h2>Payment History</h2>
+              <table>
+                <thead><tr><th>Date</th><th>Method</th><th>Notes</th><th class="number">Amount</th></tr></thead>
+                <tbody>${paymentRows || '<tr><td colspan="4">No payment records.</td></tr>'}</tbody>
+              </table>
+              ${docType === "receipt" ? '<div class="signoff"><span>Received By</span><span>Authorized Signature</span></div>' : ""}
+            </main>
+          </body>
+        </html>`);
+      printWindow.document.close();
+    } catch (error: unknown) {
+      printWindow.close();
+      setSubmitFeedback({
+        type: "error",
+        message:
+          error instanceof Error
+            ? error.message
+            : "An error occurred while creating the invoice or receipt.",
+      });
     }
   };
 
@@ -1988,6 +2229,7 @@ export default function OrdersProductionPage() {
     const today = toIsoDate(now);
     const seed = String(now.getTime());
 
+    setEditingOrderId(null);
     setOrderNo(generateOrderNoFromDate(now));
     setOrderDate(today);
     setTargetDeadline(today);
@@ -1996,6 +2238,8 @@ export default function OrdersProductionPage() {
     setCustomerName("");
     setCustomerType("Individual");
     setContactInfo("");
+    setCustomerEmail("");
+    setCustomerFacebook("");
     setCustomerAddress("");
     setCustomerMode("existing");
     setSelectedCustomerId("");
@@ -2003,6 +2247,9 @@ export default function OrdersProductionPage() {
     setDeliveryAddress("");
 
     setItems([createEmptyItem(1, seed)]);
+    setExpandedItemId(null);
+    setItemTabs({});
+    setCsvFeedback(null);
 
     setDesignLink("");
     setArtworkStatus("No Artwork Yet");
@@ -2029,10 +2276,190 @@ export default function OrdersProductionPage() {
     setCreatedTimeLabel(formatTimeLabel(now));
   };
 
-  const openOrderModal = (kind: OrderKind) => {
-    resetOrderForm();
+  const closeOrderModal = () => {
+    const key = editingOrderId ? `edit:${editingOrderId}` : "new";
+    orderDrafts.current.set(key, () => {
+      setEditingOrderId(editingOrderId);
+      setOrderNo(orderNo);
+      setOrderDate(orderDate);
+      setTargetDeadline(targetDeadline);
+      setIsRush(isRush);
+      setCustomerMode(customerMode);
+      setSelectedCustomerId(selectedCustomerId);
+      setCustomerName(customerName);
+      setCustomerType(customerType);
+      setContactInfo(contactInfo);
+      setCustomerEmail(customerEmail);
+      setCustomerFacebook(customerFacebook);
+      setCustomerAddress(customerAddress);
+      setDeliveryMethod(deliveryMethod);
+      setDeliveryAddress(deliveryAddress);
+      setItems(items);
+      setExpandedItemId(expandedItemId);
+      setItemTabs(itemTabs);
+      setDesignLink(designLink);
+      setArtworkStatus(artworkStatus);
+      setApprovalStatus(approvalStatus);
+      setApprovalDate(approvalDate);
+      setApprovedBy(approvedBy);
+      setProofVersion(proofVersion);
+      setCustomerNotes(customerNotes);
+      setInternalNotes(internalNotes);
+      setExtrasAmount(extrasAmount);
+      setRushFee(rushFee);
+      setDiscountAmount(discountAmount);
+      setDeliveryFee(deliveryFee);
+      setAlreadyPaid(alreadyPaid);
+      setAmountPaidNow(amountPaidNow);
+      setPaymentMethod(paymentMethod);
+      setSalesChannel(salesChannel);
+      setCreatedBy(createdBy);
+      setProductionStatus(productionStatus);
+      setDeliveryStatus(deliveryStatus);
+      setCreatedDateLabel(createdDateLabel);
+      setCreatedTimeLabel(createdTimeLabel);
+    });
+    setActiveKind(null);
+    setEditingOrderId(null);
     setSubmitFeedback(null);
-    setActiveKind(kind);
+  };
+
+  const openOrderModal = () => {
+    const restoreDraft = orderDrafts.current.get("new");
+    if (restoreDraft) restoreDraft();
+    else resetOrderForm();
+    setSubmitFeedback(null);
+    setActiveKind("combined");
+  };
+
+  const openOrderForEdit = async (order: OrderRecord) => {
+    setSubmitFeedback(null);
+    try {
+      const res = await fetch(`/api/orders/${order.id}`, { cache: "no-store" });
+      const data = await res.json();
+      if (!res.ok || !data.order) {
+        throw new Error(data.error || "Could not load the order for editing.");
+      }
+
+      const fullOrder = data.order as OrderRecord;
+      const restoreDraft = orderDrafts.current.get(`edit:${fullOrder.id}`);
+      if (restoreDraft) {
+        restoreDraft();
+        syncOrderIntoList(fullOrder);
+        setActiveActionModal(null);
+        setActiveKind(fullOrder.orderKind);
+        return;
+      }
+      const editItems = fullOrder.items.map((item) => {
+        const sizes = createEmptyJerseyDetails().sizes;
+        for (const part of (item.sizes || "").split(",")) {
+          const [rawSize, rawQuantity] = part.split(":");
+          const size = normalizeSizeToken(rawSize || "");
+          const quantity = Number((rawQuantity || "").trim());
+          if (size && Number.isFinite(quantity) && quantity > 0) {
+            sizes[size] = String(quantity);
+          }
+        }
+
+        const customOptions = (item.customization || "")
+          .split(",")
+          .map((option) => option.trim().toLowerCase());
+        const playerListParts = (item.playerList || "")
+          .split("·")
+          .map((part) => part.trim())
+          .filter(Boolean);
+        const playerListLink =
+          playerListParts.find((part) => /^https?:\/\//i.test(part)) || "";
+
+        return {
+          id: item.id,
+          productId: item.productId || "",
+          designBatch: item.designBatch,
+          productName: item.productName,
+          serviceType: item.serviceType,
+          details: item.details,
+          length: item.length == null ? "" : String(item.length),
+          width: item.width == null ? "" : String(item.width),
+          dimensionUnit: item.dimensionUnit || "ft",
+          qty: String(item.qty),
+          rate: String(item.rate),
+          artworkImage: item.artworkImage || "",
+          jerseyDetails: normalizeJerseyDetails({
+            enabled: Boolean(
+              item.jerseyType ||
+                item.sizes ||
+                item.customization ||
+                item.customJersey
+            ),
+            jerseyType: item.jerseyType || "Full Sublimation",
+            fabric: item.fabric || "",
+            setType: item.setType || "",
+            gender: item.gender || "",
+            designType: item.designType || "",
+            playerListLink,
+            playerListFileName: playerListParts
+              .filter((part) => part !== playerListLink)
+              .join(" · "),
+            sizes,
+            customName: customOptions.includes("name"),
+            customNumber: customOptions.includes("number"),
+            customLogo: customOptions.includes("logo"),
+            customJersey: Boolean(item.customJersey),
+            customJerseyEntries: item.customJerseyEntries || [],
+          }),
+        };
+      });
+
+      setEditingOrderId(fullOrder.id);
+      setOrderNo(fullOrder.orderNo);
+      setOrderDate(fullOrder.orderDate.slice(0, 10));
+      setTargetDeadline(fullOrder.targetDeadline.slice(0, 10));
+      setIsRush(fullOrder.isRush);
+      setCustomerMode("new");
+      setSelectedCustomerId("");
+      setCustomerName(fullOrder.customerName);
+      setCustomerType(fullOrder.customerType);
+      setContactInfo(fullOrder.contactInfo);
+      setCustomerEmail(fullOrder.customerEmail || "");
+      setCustomerFacebook(fullOrder.customerFacebook || "");
+      setCustomerAddress(fullOrder.customerAddress);
+      setDeliveryMethod(fullOrder.deliveryMethod);
+      setDeliveryAddress(fullOrder.deliveryAddress);
+      setItems(editItems.length > 0 ? editItems : [createEmptyItem()]);
+      setExpandedItemId(null);
+      setItemTabs({});
+      setDesignLink(fullOrder.designLink || "");
+      setArtworkStatus(fullOrder.artworkStatus || "No Artwork Yet");
+      setApprovalStatus(fullOrder.approvalStatus || "Pending Approval");
+      setApprovalDate(fullOrder.approvalDate?.slice(0, 10) || "");
+      setApprovedBy(fullOrder.approvedBy || "");
+      setProofVersion(fullOrder.proofVersion || "V1");
+      setCustomerNotes(fullOrder.customerNotes || "");
+      setInternalNotes(fullOrder.internalNotes || "");
+      setExtrasAmount(String(fullOrder.extrasAmount || 0));
+      setRushFee(String(fullOrder.rushFee || 0));
+      setDiscountAmount(String(fullOrder.discountAmount || 0));
+      setDeliveryFee(String(fullOrder.deliveryFee || 0));
+      setAlreadyPaid(String(fullOrder.totalPaid ?? fullOrder.alreadyPaid ?? 0));
+      setAmountPaidNow("0");
+      setPaymentMethod(fullOrder.paymentMethod || "Cash");
+      setSalesChannel(fullOrder.salesChannel || "In-store");
+      setCreatedBy(fullOrder.createdBy || "Staff A");
+      setProductionStatus(fullOrder.productionStatus || "Pending");
+      setDeliveryStatus(fullOrder.deliveryStatus || "For Pickup");
+      syncOrderIntoList(fullOrder);
+      setSubmitFeedback(null);
+      setActiveActionModal(null);
+      setActiveKind(fullOrder.orderKind);
+    } catch (error: unknown) {
+      setSubmitFeedback({
+        type: "error",
+        message:
+          error instanceof Error
+            ? error.message
+            : "An error occurred while loading the order for editing.",
+      });
+    }
   };
 
   const handleCustomerModeChange = (mode: "existing" | "new") => {
@@ -2041,6 +2468,8 @@ export default function OrdersProductionPage() {
     setCustomerName("");
     setCustomerType("Individual");
     setContactInfo("");
+    setCustomerEmail("");
+    setCustomerFacebook("");
     setCustomerAddress("");
     setDeliveryAddress("");
   };
@@ -2052,6 +2481,8 @@ export default function OrdersProductionPage() {
       setCustomerName("");
       setCustomerType("Individual");
       setContactInfo("");
+      setCustomerEmail("");
+      setCustomerFacebook("");
       setCustomerAddress("");
       return;
     }
@@ -2062,6 +2493,8 @@ export default function OrdersProductionPage() {
     setCustomerName(customer.clientName);
     setCustomerType(customer.customerType || "Individual");
     setContactInfo(contactInfo);
+    setCustomerEmail(customer.email || "");
+    setCustomerFacebook(customer.facebook || "");
     setCustomerAddress(address);
     setDeliveryAddress(address);
   };
@@ -2079,7 +2512,7 @@ export default function OrdersProductionPage() {
 
     resetOrderForm();
     setSubmitFeedback(null);
-    setActiveKind(requestedKind);
+    setActiveKind("combined");
     window.history.replaceState(
       window.history.state,
       "",
@@ -2137,7 +2570,7 @@ export default function OrdersProductionPage() {
         if (field === "productName" || field === "serviceType") {
           updated.jerseyDetails = {
             ...currentJersey,
-            enabled: isJerseyProductOrService(
+            enabled: currentJersey.customJersey || isJerseyProductOrService(
               updated.productName,
               updated.serviceType
             ),
@@ -2150,7 +2583,7 @@ export default function OrdersProductionPage() {
 
   const handleUpdateJerseyField = (
     itemId: string,
-    field: "jerseyType" | "playerListLink" | "playerListFileName",
+    field: "jerseyType" | "fabric" | "setType" | "gender" | "designType" | "playerListLink" | "playerListFileName",
     value: string
   ) => {
     setItems((prev) =>
@@ -2303,38 +2736,113 @@ export default function OrdersProductionPage() {
     );
   };
 
-  const handlePlayerListFileChange = (
+  const handleImportPlayerList = async (
     itemId: string,
     file: File | undefined
   ) => {
-    if (!file) {
-      handleUpdateJerseyField(itemId, "playerListFileName", "");
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith(".csv") || file.size > 1024 * 1024) {
+      setCsvFeedback({ itemId, type: "error", message: "Choose a CSV file no larger than 1 MB." });
       return;
     }
-    const maxBytes = 5 * 1024 * 1024;
-    if (file.size > maxBytes) {
+    setSubmitting(true);
+    try {
+      const players = parsePlayerListCsv(await file.text());
+      if (!window.confirm(
+        `Import ${players.length} players? This replaces this item's player list and sets its size breakdown and quantity from the CSV.`
+      )) return;
+      const sizes = createEmptyJerseyDetails().sizes;
+      for (const player of players) {
+        const size = normalizeSizeToken(player.size);
+        if (size) sizes[size] = String(Number(sizes[size]) + 1);
+      }
+      setItems((prev) => prev.map((row) => row.id !== itemId ? row : {
+        ...row,
+        qty: String(players.length),
+        jerseyDetails: {
+          ...normalizeJerseyDetails(row.jerseyDetails, true),
+          enabled: true,
+          customJersey: true,
+          sizes,
+          customJerseyEntries: players.map((player) => ({
+            ...createEmptyCustomJerseyEntry(),
+            ...player,
+          })),
+        },
+      }));
+      setPlayerPages((prev) => ({ ...prev, [itemId]: 0 }));
+      setCsvFeedback({ itemId, type: "success", message: `Imported ${players.length} players. Save the order to keep them.` });
+    } catch (error) {
+      setCsvFeedback({
+        itemId,
+        type: "error",
+        message: error instanceof Error ? error.message : "Could not read the CSV file.",
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleItemArtwork = async (itemId: string, file: File | undefined) => {
+    if (!file) return;
+    setSubmitting(true);
+    try {
+      if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+        throw new Error("Choose a PNG, JPG, or WEBP image.");
+      }
+      const prepared = await prepareArtworkImage(file);
+      handleUpdateItem(itemId, "artworkImage", await readFileAsDataUrl(prepared));
+      setSubmitFeedback({ type: "success", message: "Artwork added. Save the order to keep it." });
+    } catch (error) {
       setSubmitFeedback({
         type: "error",
-        message: "Ang file ay lagpas sa 5MB limit. Pumili ng mas maliit na file.",
+        message: error instanceof Error ? error.message : "Could not read the artwork image.",
       });
-      return;
+    } finally {
+      setSubmitting(false);
     }
-    handleUpdateJerseyField(itemId, "playerListFileName", file.name);
   };
 
   const handleAddItem = () => {
     const seed = String(Date.now());
-    setItems((prev) => [...prev, createEmptyItem(prev.length + 1, seed)]);
+    const newItem = createEmptyItem(items.length + 1, seed);
+    setItems((prev) => [...prev, newItem]);
+    setExpandedItemId(newItem.id);
+  };
+
+  const handleCopyItem = (item: OrderLineItemDraft) => {
+    const newItemId = createDraftId("item");
+    const jersey = normalizeJerseyDetails(item.jerseyDetails);
+    const copiedEntries = jersey.customJerseyEntries.map((entry) => ({
+      ...entry,
+      id: createDraftId("custom-jersey"),
+    }));
+    setItems((prev) => [...prev, {
+      ...item,
+      id: newItemId,
+      jerseyDetails: {
+        ...jersey,
+        sizes: { ...jersey.sizes },
+        customJerseyEntries: copiedEntries,
+      },
+    }]);
+    setExpandedItemId(newItemId);
   };
 
   const handleRemoveItem = (itemId: string) => {
+    if (expandedItemId === itemId) setExpandedItemId(null);
     setItems((prev) =>
       prev.length <= 1 ? prev : prev.filter((row) => row.id !== itemId)
     );
   };
 
+  const displayedOrders = useMemo(
+    () => filterOrdersByStatusAndType(orders, productionStatusFilter, orderTypeFilter),
+    [orders, productionStatusFilter, orderTypeFilter]
+  );
+
   const summaryStats = useMemo(() => {
-    const activeOrders = orders.filter((o) => o.orderStatus === "Active");
+    const activeOrders = displayedOrders.filter((o) => o.orderStatus === "Active");
     const inProductionCount = activeOrders.filter((o) =>
       ["For Production", "In Production", "QC"].includes(o.productionStatus)
     ).length;
@@ -2353,7 +2861,7 @@ export default function OrdersProductionPage() {
       totalReceivables,
       totalRevenue,
     };
-  }, [orders]);
+  }, [displayedOrders]);
 
   const computedTotals = useMemo(() => {
     const subtotal = items.reduce((sum, row) => {
@@ -2399,19 +2907,51 @@ export default function OrdersProductionPage() {
     amountPaidNow,
   ]);
 
+  const printOrderSummary = () => {
+    const printWindow = window.open("", "_blank");
+    if (!printWindow) {
+      setSubmitFeedback({ type: "error", message: "Allow pop-ups or new tabs to print the order summary." });
+      return;
+    }
+    const rows = items.map((item) => {
+      const qty = Math.max(0, Number(item.qty) || 0);
+      const rate = Math.max(0, Number(item.rate) || 0);
+      return `<tr><td>${escapeHtml(item.productName || item.designBatch || "New item")}</td><td>${qty}</td><td>${formatPeso(rate)}</td><td>${formatPeso(qty * rate)}</td></tr>`;
+    }).join("");
+    printWindow.document.write(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Order Summary</title><style>
+      body{font:14px Arial,sans-serif;color:#0f172a;max-width:800px;margin:32px auto;padding:0 16px}
+      table{border-collapse:collapse;width:100%;margin:20px 0}th,td{border:1px solid #cbd5e1;padding:8px;text-align:left}
+      .total{margin-left:auto;max-width:320px}.total p{display:flex;justify-content:space-between}
+      @media print{button{display:none}}
+    </style></head><body><button onclick="window.print()">Print</button><h1>Order Summary</h1>
+      <p>Current form values; changes are not saved until the order is saved.</p>
+      <p><strong>Customer:</strong> ${escapeHtml(customerName || "—")} &nbsp; <strong>Order:</strong> ${escapeHtml(orderNo || "—")}</p>
+      <table><thead><tr><th>Product</th><th>Qty</th><th>Rate</th><th>Total</th></tr></thead><tbody>${rows}</tbody></table>
+      <div class="total"><p><span>Subtotal</span><strong>${formatPeso(computedTotals.subtotal)}</strong></p>
+      <p><span>Extras</span><span>${formatPeso(Math.max(0, Number(extrasAmount) || 0))}</span></p>
+      <p><span>Rush Fee</span><span>${formatPeso(Math.max(0, Number(rushFee) || 0))}</span></p>
+      <p><span>Delivery Fee</span><span>${formatPeso(Math.max(0, Number(deliveryFee) || 0))}</span></p>
+      <p><span>Discount</span><span>-${formatPeso(Math.max(0, Number(discountAmount) || 0))}</span></p>
+      <p><strong>Grand Total</strong><strong>${formatPeso(computedTotals.grandTotal)}</strong></p>
+      <p><strong>Balance</strong><strong>${formatPeso(computedTotals.balance)}</strong></p></div></body></html>`);
+    printWindow.document.close();
+  };
+
   const handleSaveOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (
       !activeKind ||
       !customerName.trim() ||
-      (customerMode === "existing" && !selectedCustomerId)
+      (customerMode === "existing" &&
+        !selectedCustomerId &&
+        !editingOrderId)
     ) {
       setSubmitFeedback({
         type: "error",
         message:
           customerMode === "existing"
-            ? "Pumili muna ng existing customer, o piliin ang New Customer."
-            : "Paki-lagay ang Customer Name bago i-save ang order.",
+            ? "Select an existing customer or choose New Customer."
+            : "Enter the customer name before saving the order.",
       });
       return;
     }
@@ -2431,19 +2971,19 @@ export default function OrdersProductionPage() {
       );
       return (
         entries.length === 0 ||
-        entries.some(
-          (entry) =>
-            !entry.jerseyName.trim() ||
-            !entry.jerseyNumber.trim() ||
-            !entry.size.trim()
-        )
+        entries.some((entry) => {
+          const nameRequired = jersey.customName && !entry.jerseyName.trim();
+          const numberRequired = jersey.customNumber && !entry.jerseyNumber.trim();
+          const sizeRequired = !entry.size.trim();
+          return nameRequired || numberRequired || sizeRequired;
+        })
       );
     });
     if (hasIncompleteCustomJerseyEntry) {
       setSubmitFeedback({
         type: "error",
         message:
-          "Punan ang Jersey Name, Jersey Number, at Size sa bawat Custom Jersey entry bago i-save.",
+          "Enter the jersey name, jersey number, and size for each custom jersey before saving.",
       });
       return;
     }
@@ -2451,109 +2991,135 @@ export default function OrdersProductionPage() {
     setSubmitting(true);
     setSubmitFeedback(null);
     try {
-      const res = await fetch("/api/orders", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          orderNo: orderNo.trim().toUpperCase(),
-          orderKind: activeKind,
-          orderDate,
-          targetDeadline,
-          isRush,
-          customerName: customerName.trim(),
-          customerType,
-          contactInfo: contactInfo.trim(),
-          customerAddress: customerAddress.trim(),
-          deliveryMethod,
-          deliveryAddress: deliveryAddress.trim(),
-          designLink: designLink.trim(),
-          artworkStatus,
-          approvalStatus,
-          approvalDate: approvalDate || null,
-          approvedBy: approvedBy.trim(),
-          proofVersion,
-          customerNotes: customerNotes.trim(),
-          internalNotes: internalNotes.trim(),
-          extrasAmount: Math.max(0, Number(extrasAmount) || 0),
-          rushFee: Math.max(0, Number(rushFee) || 0),
-          discountAmount: Math.max(0, Number(discountAmount) || 0),
-          deliveryFee: Math.max(0, Number(deliveryFee) || 0),
-          alreadyPaid: Math.max(0, Number(alreadyPaid) || 0),
-          amountPaidNow: Math.max(0, Number(amountPaidNow) || 0),
-          paymentMethod,
-          salesChannel,
-          createdBy,
-          productionStatus,
-          deliveryStatus,
-          items: items.map((row) => {
-            const jd = normalizeJerseyDetails(row.jerseyDetails);
-            const activeCustoms = [
-              jd.customName ? "Name" : "",
-              jd.customNumber ? "Number" : "",
-              jd.customLogo ? "Logo" : "",
-              jd.customJersey ? "Custom Jersey" : "",
-            ].filter(Boolean);
+      const payload = {
+        orderNo: orderNo.trim().toUpperCase(),
+        orderKind: activeKind,
+        orderDate,
+        targetDeadline,
+        isRush,
+        customerName: customerName.trim(),
+        customerType,
+        contactInfo: contactInfo.trim(),
+        customerEmail: customerEmail.trim(),
+        customerFacebook: customerFacebook.trim(),
+        customerAddress: customerAddress.trim(),
+        deliveryMethod,
+        deliveryAddress: deliveryAddress.trim(),
+        designLink: designLink.trim(),
+        artworkStatus,
+        approvalStatus,
+        approvalDate: approvalDate || null,
+        approvedBy: approvedBy.trim(),
+        proofVersion,
+        customerNotes: customerNotes.trim(),
+        internalNotes: internalNotes.trim(),
+        extrasAmount: Math.max(0, Number(extrasAmount) || 0),
+        rushFee: Math.max(0, Number(rushFee) || 0),
+        discountAmount: Math.max(0, Number(discountAmount) || 0),
+        deliveryFee: Math.max(0, Number(deliveryFee) || 0),
+        alreadyPaid: Math.max(0, Number(alreadyPaid) || 0),
+        amountPaidNow: editingOrderId
+          ? 0
+          : Math.max(0, Number(amountPaidNow) || 0),
+        paymentMethod,
+        salesChannel,
+        createdBy,
+        productionStatus,
+        deliveryStatus,
+        items: items.map((row) => {
+          const jd = normalizeJerseyDetails(row.jerseyDetails);
+          const activeCustoms = [
+            jd.customName ? "Name" : "",
+            jd.customNumber ? "Number" : "",
+            jd.customLogo ? "Logo" : "",
+            jd.customJersey ? "Custom Jersey" : "",
+          ].filter(Boolean);
 
-            const sizesSummary = jd.enabled
-              ? formatJerseySizesSummary(jd.sizes)
-              : "";
+          const sizesSummary = jd.enabled
+            ? formatJerseySizesSummary(jd.sizes)
+            : "";
 
-            const playerListSummary = [
-              jd.playerListFileName,
-              jd.playerListLink.trim(),
-            ]
-              .filter(Boolean)
-              .join(" · ");
+          const playerListSummary = [
+            jd.playerListFileName,
+            jd.playerListLink.trim(),
+          ]
+            .filter(Boolean)
+            .join(" · ");
 
-            return {
-              productId: row.productId || null,
-              designBatch: row.designBatch.trim() || "Design A",
-              productName: row.productName.trim(),
-              serviceType:
-                row.serviceType.trim() || (jd.enabled ? jd.jerseyType : ""),
-              details: row.details.trim(),
-              qty: Math.max(0.001, Number(row.qty) || 1),
-              rate: Math.max(0, Number(row.rate) || 0),
-              jerseyType: jd.enabled ? jd.jerseyType : undefined,
-              sizes: sizesSummary || undefined,
-              customization:
-                activeCustoms.length > 0 ? activeCustoms.join(", ") : undefined,
-              playerList: playerListSummary || undefined,
-              customJersey: jd.customJersey,
-              customJerseyEntries: jd.customJersey
-                ? normalizeCustomJerseyEntries(
-                    jd.customJerseyEntries
-                  ).filter(
-                    (entry) =>
-                      Boolean(
-                        entry.jerseyName.trim() &&
-                          entry.jerseyNumber.trim() &&
-                          entry.size.trim()
-                      )
-                  )
-                : [],
-              artworkImage: row.artworkImage || undefined,
-            };
-          }),
+          return {
+            id: row.id,
+            productId: row.productId || null,
+            designBatch: row.designBatch.trim() || "Design A",
+            productName: row.productName.trim(),
+            serviceType:
+              row.serviceType.trim() || (jd.enabled ? jd.jerseyType : ""),
+            details: row.details.trim(),
+            length: row.length,
+            width: row.width,
+            dimensionUnit: row.dimensionUnit,
+            qty: Math.max(0.001, Number(row.qty) || 1),
+            rate: Math.max(0, Number(row.rate) || 0),
+            jerseyType: jd.enabled ? jd.jerseyType : undefined,
+            fabric: jd.enabled ? jd.fabric : undefined,
+            setType: jd.enabled ? jd.setType : undefined,
+            gender: jd.enabled ? jd.gender : undefined,
+            designType: jd.enabled ? jd.designType : undefined,
+            sizes: sizesSummary || undefined,
+            customization:
+              activeCustoms.length > 0 ? activeCustoms.join(", ") : undefined,
+            playerList: playerListSummary || undefined,
+            customJersey: jd.customJersey,
+            customJerseyEntries: jd.customJersey
+              ? normalizeCustomJerseyEntries(
+                  jd.customJerseyEntries
+                ).filter(
+                  (entry) =>
+                    Boolean(
+                      entry.jerseyName.trim() &&
+                        entry.jerseyNumber.trim() &&
+                        entry.size.trim()
+                    )
+                )
+              : [],
+            artworkImage: row.artworkImage || undefined,
+          };
         }),
-      });
+      };
+      const res = await fetch(
+        editingOrderId ? `/api/orders/${editingOrderId}` : "/api/orders",
+        {
+          method: editingOrderId ? "PATCH" : "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            editingOrderId
+              ? { ...payload, action: "update_order" }
+              : payload
+          ),
+        }
+      );
 
       const data = await res.json();
       if (!res.ok) {
         setSubmitFeedback({
           type: "error",
-          message: data.error || "Hindi na-save ang order.",
+          message: data.error || "The order could not be saved.",
         });
         return;
       }
 
       if (data.order) {
-        setOrders((prev) => [data.order, ...prev]);
+        if (editingOrderId) {
+          syncOrderIntoList(data.order);
+        } else {
+          setOrders((prev) => [data.order, ...prev]);
+        }
         const savedCustomer: CustomerOption = {
           id: String(data.order.id),
           clientName: String(data.order.customerName || customerName.trim()),
           customerType: String(data.order.customerType || customerType),
           contactInfo: String(data.order.contactInfo || contactInfo.trim()),
+          email: String(data.order.customerEmail || customerEmail.trim()),
+          facebook: String(data.order.customerFacebook || customerFacebook.trim()),
           address: String(data.order.customerAddress || customerAddress),
         };
         setCustomers((prev) => [
@@ -2565,36 +3131,35 @@ export default function OrdersProductionPage() {
           ),
         ]);
       }
+      orderDrafts.current.delete(editingOrderId ? `edit:${editingOrderId}` : "new");
+      resetOrderForm();
       setActiveKind(null);
+      setEditingOrderId(null);
       setSubmitFeedback({
         type: "success",
         message:
           data.message ||
-          `Na-save na ang order ${data.order?.orderNo || orderNo} para kay ${customerName.trim()}!`,
+          (editingOrderId
+            ? `Order ${data.order?.orderNo || orderNo} was updated.`
+            : `Order ${data.order?.orderNo || orderNo} was saved for ${customerName.trim()}.`),
       });
     } catch {
       setSubmitFeedback({
         type: "error",
-        message: "May error habang sine-save ang order.",
+        message: "An error occurred while saving the order.",
       });
     } finally {
       setSubmitting(false);
     }
   };
 
-  const modalTitle =
-    activeKind === "per_piece"
-      ? "Record Per-Piece / Sublimation Order"
-      : activeKind === "prints"
-        ? "Record Tarp & Sticker / Prints Order"
-        : "Record Combined System 1 + System 2 Order";
+  const modalTitle = editingOrderId
+    ? `Edit Order ${orderNo}`
+    : "Create New Order";
 
-  const modalBanner =
-    activeKind === "per_piece"
-      ? "System 1 — Per-Piece / Custom · Shared Customer & Payment Ledger"
-      : activeKind === "prints"
-        ? "System 2 — Prints / Measurement-Based · Shared Customer & Payment Ledger"
-        : "Combined Order — System 1 + System 2 · Shared Customer & Payment Ledger";
+  const modalBanner = editingOrderId
+    ? "Update order details and line items"
+    : "Combined order · Multiple items and designs";
 
   const qcItemsList = [
     {
@@ -2726,37 +3291,20 @@ export default function OrdersProductionPage() {
               Orders &amp; Production
             </h2>
             <p className="mt-1 text-xs font-medium text-slate-500">
-              {orders.length} unique master orders · cancelled orders are locked
+              {displayedOrders.length} unique master orders · cancelled orders are locked
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              onClick={() => openOrderModal("combined")}
+              onClick={openOrderModal}
               className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-blue-700"
             >
               <Plus className="h-4 w-4" />
               <span>Combined Order</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => openOrderModal("per_piece")}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-800 shadow-2xs transition hover:border-slate-300 hover:bg-slate-50"
-            >
-              <Plus className="h-3.5 w-3.5 text-indigo-600" />
-              <span>Per-Piece</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => openOrderModal("prints")}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-800 shadow-2xs transition hover:border-slate-300 hover:bg-slate-50"
-            >
-              <Plus className="h-3.5 w-3.5 text-cyan-600" />
-              <span>Prints</span>
-            </button>
           </div>
         </div>
 
@@ -2844,7 +3392,37 @@ export default function OrdersProductionPage() {
           </select>
         </div>
 
-        <div className="lg:col-span-2">
+        <div className="lg:col-span-3">
+          <label htmlFor="production-status-filter" className={fieldLabelCls}>Production Status</label>
+          <select
+            id="production-status-filter"
+            value={productionStatusFilter}
+            onChange={(e) => setProductionStatusFilter(e.target.value)}
+            className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 transition focus:border-blue-500 focus:bg-white focus:outline-none"
+          >
+            <option value="">All Production Statuses</option>
+            {PRODUCTION_STATUS_OPTIONS.map((status) => <option key={status} value={status}>{status}</option>)}
+          </select>
+        </div>
+
+        <div className="lg:col-span-3">
+          <label htmlFor="order-type-filter" className={fieldLabelCls}>Order Type</label>
+          <select
+            id="order-type-filter"
+            value={orderTypeFilter}
+            onChange={(e) => {
+              const value = e.target.value;
+              if (value === "all" || value === "regular" || value === "rush") setOrderTypeFilter(value);
+            }}
+            className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 transition focus:border-blue-500 focus:bg-white focus:outline-none"
+          >
+            <option value="all">All Order Types</option>
+            <option value="regular">Regular</option>
+            <option value="rush">Rush</option>
+          </select>
+        </div>
+
+        <div className="lg:col-span-3">
           <label className={fieldLabelCls}>From</label>
           <input
             type="date"
@@ -2854,7 +3432,7 @@ export default function OrdersProductionPage() {
           />
         </div>
 
-        <div className="lg:col-span-2">
+        <div className="lg:col-span-3">
           <label className={fieldLabelCls}>To</label>
           <input
             type="date"
@@ -2904,18 +3482,18 @@ export default function OrdersProductionPage() {
                   </td>
                 </tr>
               </tbody>
-            ) : orders.length === 0 ? (
+            ) : displayedOrders.length === 0 ? (
               <tbody>
                 <tr>
                   <td colSpan={7} className="py-10 text-center text-slate-400">
-                    No orders found. Click Combined Order, Per-Piece, or Prints to
+                    No orders found. Click Combined Order to
                     create one.
                   </td>
                 </tr>
               </tbody>
             ) : (
               <tbody className="divide-y divide-slate-100">
-                {orders.map((ord) => {
+                {displayedOrders.map((ord) => {
                   const locked = ord.orderStatus === "Cancelled";
                   const summary =
                     ord.items.length > 0
@@ -3024,7 +3602,7 @@ export default function OrdersProductionPage() {
                           <button
                             type="button"
                             disabled={locked}
-                            onClick={() => loadOrderDetail(ord, "view")}
+                            onClick={() => void openOrderForEdit(ord)}
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-40"
                           >
                             <Pencil className="h-3 w-3" />
@@ -3070,8 +3648,8 @@ export default function OrdersProductionPage() {
 
       {/* FRIENDLY ORDER VIEWER & JOB CARD MODAL */}
       {activeActionModal === "view" && selectedOrder && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
-          <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
+        <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-950/60 p-2 backdrop-blur-xs sm:items-center sm:p-4">
+          <div className="flex max-h-[calc(100dvh-1rem)] min-w-0 w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl sm:max-h-[92vh]">
             <div className="flex items-center justify-between border-b border-slate-200 bg-white px-6 py-4">
               <div>
                 <h3 className="text-lg font-bold text-slate-900">
@@ -3109,7 +3687,7 @@ export default function OrdersProductionPage() {
               </button>
             </div>
 
-            <div className="flex-1 space-y-5 overflow-y-auto bg-slate-50/60 px-6 py-5 text-xs">
+            <div className="min-w-0 flex-1 space-y-5 overflow-x-hidden overflow-y-auto bg-slate-50/60 px-3 py-5 text-xs sm:px-6">
               {submitFeedback && (
                 <div
                   className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-xs font-semibold ${
@@ -3208,7 +3786,7 @@ export default function OrdersProductionPage() {
                         className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3"
                       >
                         <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-start">
-                          <div className="space-y-1">
+                          <div className="min-w-0 space-y-1">
                             <div className="text-xs font-bold text-slate-900">
                               Order #{idx + 1} · {it.designBatch} —{" "}
                               {it.productName}
@@ -3238,7 +3816,7 @@ export default function OrdersProductionPage() {
                               it.playerLayout.players.some((player) =>
                                 player.playerName.trim()
                               ) && (
-                                <div className="mt-2 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+                                <div className="mt-2 w-full min-w-0 max-w-full overflow-x-auto rounded-lg border border-slate-200 bg-white">
                                   <div className="border-b border-slate-200 bg-slate-900 px-2.5 py-1.5 text-[10px] font-bold text-white">
                                     PLAYER LAYOUT MASTERLIST ·{" "}
                                     {
@@ -3247,7 +3825,7 @@ export default function OrdersProductionPage() {
                                     }{" "}
                                     PLAYERS
                                   </div>
-                                  <table className="w-full min-w-[900px] border-collapse text-[10px]">
+                                  <table className="w-full min-w-[640px] border-collapse text-[10px] lg:min-w-[900px]">
                                     <thead className="bg-green-800 text-left text-white">
                                       <tr>
                                         <th className="border border-slate-300 px-2 py-1">
@@ -3340,7 +3918,7 @@ export default function OrdersProductionPage() {
                             <img
                               src={it.artworkImage}
                               alt={`${it.designBatch} artwork`}
-                              className="max-h-48 rounded-lg border border-slate-200 bg-white object-contain"
+                              className="block h-auto max-h-48 max-w-full rounded-lg border border-slate-200 bg-white object-contain"
                             />
                           </div>
                         )}
@@ -3521,6 +4099,204 @@ export default function OrdersProductionPage() {
         </div>
       )}
 
+      {activeActionModal === "payments" && selectedOrder && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
+          <div className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
+              <div>
+                <h3 className="text-lg font-bold text-slate-900">
+                  Payments · {selectedOrder.orderNo}
+                </h3>
+                <p className="mt-1 text-xs text-slate-500">
+                  {selectedOrder.customerName}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveActionModal(null)}
+                aria-label="Close payments"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-4 overflow-y-auto bg-slate-50/60 px-6 py-5 text-xs">
+              {submitFeedback && (
+                <div
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs font-semibold ${
+                    submitFeedback.type === "success"
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                      : "border-rose-200 bg-rose-50 text-rose-800"
+                  }`}
+                >
+                  {submitFeedback.message}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="rounded-xl border border-slate-200 bg-white p-3">
+                  <div className="text-[11px] font-semibold text-slate-500">
+                    Grand Total
+                  </div>
+                  <div className="mt-1 text-sm font-bold text-slate-900">
+                    {formatPeso(selectedOrder.grandTotal)}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-3">
+                  <div className="text-[11px] font-semibold text-slate-500">
+                    Paid
+                  </div>
+                  <div className="mt-1 text-sm font-bold text-emerald-700">
+                    {formatPeso(selectedOrder.totalPaid || 0)}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-3">
+                  <div className="text-[11px] font-semibold text-slate-500">
+                    Balance
+                  </div>
+                  <div className="mt-1 text-sm font-bold text-rose-700">
+                    {formatPeso(selectedOrder.balance)}
+                  </div>
+                </div>
+              </div>
+
+              <section className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                <div className="border-b border-slate-100 px-4 py-3 text-xs font-bold text-slate-900">
+                  Payment History
+                </div>
+                {selectedOrder.payments && selectedOrder.payments.length > 0 ? (
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[600px] text-left text-xs">
+                      <thead className="bg-slate-50 text-[11px] font-semibold text-slate-500">
+                        <tr>
+                          <th className="px-4 py-2.5">Date</th>
+                          <th className="px-4 py-2.5">Method</th>
+                          <th className="px-4 py-2.5">Notes</th>
+                          <th className="px-4 py-2.5">Recorded By</th>
+                          <th className="px-4 py-2.5 text-right">Amount</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {selectedOrder.payments.map((payment) => (
+                          <tr key={payment.id}>
+                            <td className="whitespace-nowrap px-4 py-2.5">
+                              {payment.paymentDate}
+                            </td>
+                            <td className="px-4 py-2.5">
+                              {payment.paymentMethod}
+                            </td>
+                            <td className="px-4 py-2.5">
+                              {payment.notes || "—"}
+                            </td>
+                            <td className="px-4 py-2.5">
+                              {payment.createdBy}
+                            </td>
+                            <td className="whitespace-nowrap px-4 py-2.5 text-right font-semibold text-slate-900">
+                              {formatPeso(payment.amount)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="px-4 py-6 text-center text-xs text-slate-400">
+                    No payment records yet.
+                  </div>
+                )}
+              </section>
+
+              <form
+                id="payment-form"
+                onSubmit={handleSavePayment}
+                className="space-y-3 rounded-xl border border-slate-200 bg-white p-4"
+              >
+                <h4 className="text-xs font-bold text-slate-900">
+                  Record a Payment
+                </h4>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className={fieldLabelCls}>Payment Date</label>
+                    <input
+                      type="date"
+                      required
+                      value={payDate}
+                      onChange={(e) => setPayDate(e.target.value)}
+                      className={inputCls}
+                    />
+                  </div>
+
+                  <div>
+                    <label className={fieldLabelCls}>Amount ₱</label>
+                    <input
+                      type="number"
+                      required
+                      min="0.01"
+                      step="0.01"
+                      value={payAmount}
+                      onChange={(e) => setPayAmount(e.target.value)}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div>
+                    <label className={fieldLabelCls}>Payment Method</label>
+                    <select
+                      value={payMethod}
+                      onChange={(e) => setPayMethod(e.target.value)}
+                      className={inputCls}
+                    >
+                      <option value="Cash">Cash</option>
+                      <option value="GCash">GCash</option>
+                      <option value="Bank Transfer">Bank Transfer</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className={fieldLabelCls}>Notes</label>
+                    <input
+                      type="text"
+                      value={payNotes}
+                      onChange={(e) => setPayNotes(e.target.value)}
+                      placeholder="Optional payment note"
+                      className={inputCls}
+                    />
+                  </div>
+                </div>
+              </form>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-white px-6 py-4">
+              <button
+                type="button"
+                onClick={() => setActiveActionModal(null)}
+                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Close
+              </button>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openPrintableDocument(selectedOrder, "invoice")
+                  }
+                  className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100"
+                >
+                  Invoice
+                </button>
+                <button
+                  type="submit"
+                  form="payment-form"
+                  disabled={submitting}
+                  className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+                >
+                  {submitting ? "Saving Payment..." : "Record Payment"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* PRODUCTION JOBS MODAL (with Image Upload for Job Card) */}
       {activeActionModal === "jobs" && selectedOrder && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
@@ -3563,6 +4339,13 @@ export default function OrdersProductionPage() {
                 </div>
               )}
 
+              {submitFeedback?.code === "LEGACY_RECONCILIATION_REQUIRED" && (
+                <button type="button" disabled={submitting}
+                  onClick={handleReconcileProductionStock}
+                  className="rounded-lg border border-rose-300 bg-white px-3 py-1.5 font-semibold text-rose-800 disabled:opacity-50">
+                  Mark Stock Reconciled
+                </button>
+              )}
               {buildJobCardsFromOrder(selectedOrder).map((job) => {
                 const isSelected = job.id === selectedJobId;
                 return (
@@ -4074,34 +4857,48 @@ export default function OrdersProductionPage() {
 
       {/* CREATE ORDER MODAL */}
       {activeKind && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
-          <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-200 bg-white px-6 py-4">
-              <div>
-                <h3 className="text-base font-bold text-slate-900">
+        <div className="fixed inset-0 z-50 bg-slate-950/60">
+          <div role="dialog" aria-modal="true" aria-labelledby="create-order-title" className="flex h-dvh w-full flex-col overflow-hidden bg-slate-50">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
+              <div className="flex items-center gap-3">
+                <span className="rounded-lg bg-blue-600 p-2 text-white"><ClipboardList className="h-5 w-5" /></span>
+                <div>
+                <h3 id="create-order-title" className="text-base font-bold text-slate-900">
                   {modalTitle}
                 </h3>
                 <p className="mt-0.5 text-[11px] font-medium text-slate-500">
-                  {modalBanner}
+                  {editingOrderId ? modalBanner : "Staff Order Entry · Multiple Products in One Order"}
                 </p>
+                </div>
               </div>
               <button
                 type="button"
-                onClick={() => setActiveKind(null)}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                onClick={closeOrderModal}
+                disabled={submitting}
+                className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
               >
-                <X className="h-4 w-4" />
+                Back to Orders
               </button>
             </div>
 
+            <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto lg:grid-cols-12 lg:items-start lg:gap-3 lg:p-3">
             <form
               id="create-order-form"
               onSubmit={handleSaveOrder}
-              className="flex-1 space-y-5 overflow-y-auto bg-slate-50/60 px-6 py-5 text-xs"
+              onInvalidCapture={(event) => {
+                (event.target as HTMLElement).closest("details")?.setAttribute("open", "");
+                const itemId = (event.target as HTMLElement).closest<HTMLElement>("[data-order-item-id]")?.dataset.orderItemId;
+                if (itemId) {
+                  setExpandedItemId(itemId);
+                  setItemTabs((prev) => ({ ...prev, [itemId]: "specifications" }));
+                  setSubmitFeedback({ type: "error", message: "Check the highlighted item details before saving." });
+                }
+              }}
+              className="flex min-w-0 flex-col gap-3 p-3 text-xs lg:col-span-8 lg:p-0"
             >
               {submitFeedback && (
                 <div
-                  className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-xs font-semibold ${
+                  className={`-order-1 flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-xs font-semibold ${
                     submitFeedback.type === "success"
                       ? "border-emerald-200 bg-emerald-50 text-emerald-800"
                       : "border-rose-200 bg-rose-50 text-rose-800"
@@ -4119,16 +4916,22 @@ export default function OrdersProductionPage() {
               )}
 
               {/* Section A — Order */}
-              <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+              <section className="order-2 space-y-3 rounded-xl border border-slate-200/80 bg-white p-4 shadow-sm">
                 <div className="flex items-center gap-2 border-b border-slate-100 pb-2.5">
-                  <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-blue-50 text-blue-700">
-                    <ClipboardList className="h-3.5 w-3.5" />
+                  <span className="flex h-6 w-8 items-center justify-center rounded-md bg-blue-600 font-bold text-white">
+                    02
                   </span>
-                  <h4 className="text-xs font-bold tracking-wider text-slate-800 uppercase">
-                    Section A — Order
+                  <h4 className="text-sm font-bold text-slate-900">
+                    Order Information
                   </h4>
                 </div>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                  <label><span className={fieldLabelCls}>Order Source</span><select value={salesChannel} onChange={(e) => setSalesChannel(e.target.value)} className={inputCls}>{SALES_CHANNEL_OPTIONS.map((channel) => <option key={channel} value={channel}>{channel}</option>)}</select></label>
+                  <label><span className={fieldLabelCls}>Order Type</span><select value={isRush ? "Rush" : "Regular"} onChange={(e) => setIsRush(e.target.value === "Rush")} className={inputCls}><option>Regular</option><option>Rush</option></select></label>
+                  <label><span className={fieldLabelCls}>Target Release Date</span><input type="date" value={targetDeadline} onChange={(e) => setTargetDeadline(e.target.value)} className={inputCls} /></label>
+                  <label><span className={fieldLabelCls}>Order Taken By</span><select value={createdBy} onChange={(e) => setCreatedBy(e.target.value)} disabled={Boolean(editingOrderId)} className={inputCls}>{ORDER_TAKEN_BY_OPTIONS.map((staff) => <option key={staff} value={staff}>{staff}</option>)}</select></label>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div>
                     <label className={fieldLabelCls}>Order No.</label>
                     <input
@@ -4147,37 +4950,17 @@ export default function OrdersProductionPage() {
                       className={inputCls}
                     />
                   </div>
-                  <div>
-                    <label className={fieldLabelCls}>Target Deadline</label>
-                    <input
-                      type="date"
-                      value={targetDeadline}
-                      onChange={(e) => setTargetDeadline(e.target.value)}
-                      className={inputCls}
-                    />
-                  </div>
-                  <div className="flex items-end pb-1">
-                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-800">
-                      <input
-                        type="checkbox"
-                        checked={isRush}
-                        onChange={(e) => setIsRush(e.target.checked)}
-                        className="h-4 w-4 rounded border-slate-300 text-blue-600"
-                      />
-                      <span>Rush Order</span>
-                    </label>
-                  </div>
                 </div>
               </section>
 
               {/* Section B — Customer */}
-              <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+              <section className="order-1 space-y-3 rounded-xl border border-slate-200/80 bg-white p-4 shadow-sm">
                 <div className="flex items-center gap-2 border-b border-slate-100 pb-2.5">
-                  <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-indigo-50 text-indigo-700">
-                    <UserCheck className="h-3.5 w-3.5" />
+                  <span className="flex h-6 w-8 items-center justify-center rounded-md bg-blue-600 font-bold text-white">
+                    01
                   </span>
-                  <h4 className="text-xs font-bold tracking-wider text-slate-800 uppercase">
-                    Section B — Customer &amp; Delivery
+                  <h4 className="text-sm font-bold text-slate-900">
+                    Customer Information
                   </h4>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -4186,7 +4969,7 @@ export default function OrdersProductionPage() {
                     onClick={() => handleCustomerModeChange("existing")}
                     className={`rounded-lg border-2 px-3 py-2 text-xs font-bold transition ${
                       customerMode === "existing"
-                        ? "border-indigo-600 bg-indigo-600 text-white shadow-sm"
+                        ? "border-blue-600 bg-blue-600 text-white shadow-sm"
                         : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
                     }`}
                   >
@@ -4197,7 +4980,7 @@ export default function OrdersProductionPage() {
                     onClick={() => handleCustomerModeChange("new")}
                     className={`rounded-lg border-2 px-3 py-2 text-xs font-bold transition ${
                       customerMode === "new"
-                        ? "border-emerald-600 bg-emerald-600 text-white shadow-sm"
+                        ? "border-blue-600 bg-blue-600 text-white shadow-sm"
                         : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
                     }`}
                   >
@@ -4205,7 +4988,12 @@ export default function OrdersProductionPage() {
                   </button>
                 </div>
                 {customerMode === "existing" && (
-                  <div>
+                  <div className="space-y-2">
+                    <label className="relative block">
+                      <span className="sr-only">Search customers</span>
+                      <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+                      <input type="search" value={customerSearch} onChange={(e) => setCustomerSearch(e.target.value)} placeholder="Search by customer name, contact number, or organization..." className={`${inputCls} pl-9`} />
+                    </label>
                     <label
                       htmlFor="f_existingCustomer"
                       className={fieldLabelCls}
@@ -4228,7 +5016,7 @@ export default function OrdersProductionPage() {
                             ? "— Choose a customer —"
                             : "No existing customers found"}
                       </option>
-                      {customers.map((customer) => (
+                      {customers.filter((customer) => customer.id === selectedCustomerId || [customer.clientName, customer.contactInfo, customer.email, customer.facebook, customer.address].some((value) => (value || "").toLowerCase().includes(customerSearch.toLowerCase().trim()))).map((customer) => (
                         <option key={customer.id} value={customer.id}>
                           {customer.clientName}
                           {customer.contactInfo && customer.contactInfo !== "—"
@@ -4239,14 +5027,25 @@ export default function OrdersProductionPage() {
                     </select>
                     {!customerLoading && customers.length === 0 && (
                       <p className="mt-1 text-[11px] font-medium text-amber-700">
-                        Walang customer record pa. Piliin ang New Customer para
-                        magpatuloy.
+                        No customer records yet. Choose New Customer to continue.
                       </p>
                     )}
                   </div>
                 )}
+                {customerMode === "existing" && customerName && (
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-indigo-100 bg-indigo-50/70 p-3">
+                    <UserCheck className="h-5 w-5 text-blue-700" />
+                    <strong className="text-slate-900">{customerName}</strong>
+                    {selectedCustomerId && <span className="rounded bg-indigo-100 px-2 py-0.5 font-semibold text-indigo-800">{selectedCustomerId}</span>}
+                    <span className="text-slate-600">{contactInfo}</span>
+                    <span className="text-slate-600">{customerEmail}</span>
+                    <span className="text-slate-600">{customerFacebook}</span>
+                    <span className="text-slate-600">{customerType}</span>
+                    <span className="text-slate-600">{customerAddress}</span>
+                  </div>
+                )}
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                  <div>
+                  <div className="relative">
                     <label className={fieldLabelCls}>Customer Name *</label>
                     {customerMode === "existing" ? (
                       <input
@@ -4258,14 +5057,48 @@ export default function OrdersProductionPage() {
                         className={`${inputCls} border-2 border-slate-200 bg-slate-100 font-semibold`}
                       />
                     ) : (
-                      <input
-                        type="text"
-                        required
-                        value={customerName}
-                        onChange={(e) => setCustomerName(e.target.value)}
-                        placeholder="Full name or team"
-                        className={`${inputCls} border-2 border-emerald-200`}
-                      />
+                      <>
+                        <input
+                          type="text"
+                          required
+                          value={customerName}
+                          onChange={(e) => {
+                            setCustomerName(e.target.value);
+                            if (selectedCustomerId) setSelectedCustomerId("");
+                          }}
+                          placeholder="Full name or team"
+                          className={`${inputCls} border-2 border-emerald-200`}
+                        />
+                        {customerName.trim().length > 0 &&
+                          suggestedCustomers.length > 0 &&
+                          !selectedCustomerId && (
+                          <ul className="absolute z-20 mt-1 w-full max-h-60 overflow-auto rounded-xl border border-slate-200 bg-white shadow-lg ring-1 ring-slate-900/5">
+                            {suggestedCustomers.slice(0, 8).map((c) => (
+                              <li key={c.id}>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSelectExistingCustomer(c.id)}
+                                  className="w-full flex items-center gap-2 px-3 py-2 text-sm text-left hover:bg-blue-50"
+                                >
+                                  <span className="font-semibold text-slate-900">
+                                    {c.clientName}
+                                  </span>
+                                  {c.contactInfo && c.contactInfo !== "—" ? (
+                                    <span className="text-[11px] text-slate-500">
+                                      · {c.contactInfo}
+                                    </span>
+                                  ) : null}
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                        {selectedCustomerId && (
+                          <p className="mt-1 text-[11px] text-blue-700">
+                            Existing customer matched — details pre-filled.
+                          </p>
+                        )}
+                      </>
                     )}
                   </div>
                   <div>
@@ -4291,16 +5124,30 @@ export default function OrdersProductionPage() {
                     </select>
                   </div>
                   <div>
-                    <label className={fieldLabelCls}>Contact Info</label>
+                    <label className={fieldLabelCls}>Contact Number / Existing Contact</label>
                     <input
-                      type="text"
+                      type="tel"
+                      maxLength={160}
                       value={contactInfo}
                       onChange={(e) => setContactInfo(e.target.value)}
-                      placeholder="Mobile / FB / Email"
+                      placeholder="Contact number"
                       readOnly={customerMode === "existing"}
                       className={`${inputCls} border-2 border-slate-200 read-only:bg-slate-100`}
                     />
                   </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label>
+                    <span className={fieldLabelCls}>Email</span>
+                    <input type="email" maxLength={255} value={customerEmail} onChange={(e) => setCustomerEmail(e.target.value)}
+                      placeholder="Email address" readOnly={customerMode === "existing"} className={`${inputCls} read-only:bg-slate-100`} />
+                  </label>
+                  <label>
+                    <span className={fieldLabelCls}>Facebook</span>
+                    <input type="text" maxLength={255} value={customerFacebook} onChange={(e) => setCustomerFacebook(e.target.value)}
+                      placeholder="Facebook name or link" readOnly={customerMode === "existing"} className={`${inputCls} read-only:bg-slate-100`} />
+                  </label>
                 </div>
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -4341,162 +5188,356 @@ export default function OrdersProductionPage() {
               </section>
 
               {/* Section C — Products & Services */}
-              <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
-                <div className="flex items-center gap-2 border-b border-slate-100 pb-2.5">
-                  <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-cyan-50 text-cyan-700">
-                    <Package className="h-3.5 w-3.5" />
+              <section className="order-3 space-y-3 rounded-xl border border-slate-200/80 bg-white p-4 shadow-sm">
+                <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 pb-2.5">
+                  <span className="flex h-6 w-8 items-center justify-center rounded-md bg-blue-600 font-bold text-white">
+                    03
                   </span>
-                  <h4 className="text-xs font-bold tracking-wider text-slate-800 uppercase">
-                    Section C — Products &amp; Services
+                  <h4 className="text-sm font-bold text-slate-900">
+                    Order Items
                   </h4>
+                  <span className="text-[11px] text-slate-500">{items.length} {items.length === 1 ? "item" : "items"}</span>
+                  <button type="button" onClick={handleAddItem}
+                    className="ml-auto inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700">
+                    <Plus className="h-3.5 w-3.5" /> Add Product
+                  </button>
                 </div>
 
                 <div className="space-y-3">
-                  {items.map((row) => {
+                  {items.map((row, index) => {
                     const jd = normalizeJerseyDetails(row.jerseyDetails);
                     const lineTotal =
                       Math.max(0, Number(row.qty) || 0) *
                       Math.max(0, Number(row.rate) || 0);
+                    const expanded = expandedItemId === null ? index === 0 : expandedItemId === row.id;
+                    const activeTab = itemTabs[row.id] || "specifications";
+                    const playerPageCount = Math.max(1, Math.ceil(jd.customJerseyEntries.length / 5));
+                    const playerPage = Math.min(playerPages[row.id] || 0, playerPageCount - 1);
+                    const sizeTotal = SIZE_KEYS.reduce((sum, size) => sum + Math.max(0, Number(jd.sizes[size]) || 0), 0);
+                    const players = jd.customJerseyEntries.filter(
+                      (entry) => entry.jerseyName.trim() || entry.jerseyNumber.trim() || entry.size.trim()
+                    );
+                    const playerSizes = SIZE_KEYS.map((size) =>
+                      players.filter((entry) => normalizeSizeToken(entry.size) === size).length
+                    );
+                    const playersMatch = jd.customJersey && players.length > 0 &&
+                      players.every((entry) => entry.jerseyName.trim() && entry.jerseyNumber.trim() && normalizeSizeToken(entry.size)) &&
+                      players.length === Number(row.qty) && players.length === sizeTotal &&
+                      SIZE_KEYS.every((size, sizeIndex) => Number(jd.sizes[size] || 0) === playerSizes[sizeIndex]);
 
                     return (
                       <div
                         key={row.id}
+                        data-order-item-id={row.id}
                         className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/60 p-3.5"
                       >
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-6">
-                          <div>
-                            <label className={fieldLabelCls}>Design / Batch</label>
-                            <input
-                              type="text"
-                              value={row.designBatch}
-                              onChange={(e) =>
-                                handleUpdateItem(
-                                  row.id,
-                                  "designBatch",
-                                  e.target.value
-                                )
-                              }
-                              className={inputCls}
-                            />
+                        <div className="flex flex-wrap items-center justify-between gap-3 bg-indigo-50 border border-indigo-100 rounded-xl p-3">
+                          <div className="flex items-center gap-3">
+                            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-100 text-indigo-700">
+                              <Shirt className="h-4 w-4" />
+                            </span>
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <span className="inline-flex items-center rounded-md bg-indigo-600 px-2 py-0.5 text-[10px] font-bold text-white uppercase">
+                                  ITEM {String(index + 1).padStart(2, "0")}
+                                </span>
+                                <span className="text-base font-semibold text-slate-900">
+                                  {row.productName || row.designBatch || "New item / design"}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-500 leading-tight">
+                                {row.designBatch || "Design A"}
+                                {jd.enabled && ` · ${formatJerseySizesSummary(jd.sizes)}`}
+                              </p>
+                            </div>
                           </div>
-
-                          <div className="sm:col-span-2">
-                            <label className={fieldLabelCls}>
-                              Catalog Product
-                            </label>
-                            <select
-                              value={row.productId}
-                              onChange={(e) =>
-                                handleSelectCatalogProduct(
-                                  row.id,
-                                  e.target.value
-                                )
-                              }
-                              className={inputCls}
-                            >
-                              <option value="">— Custom / Manual —</option>
-                              {catalogProducts.map((p) => (
-                                <option key={p.id} value={p.id}>
-                                  {p.name} ({formatPeso(p.baseRate)})
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-
-                          <div className="sm:col-span-3">
-                            <label className={fieldLabelCls}>
-                              Product Name
-                            </label>
-                            <input
-                              type="text"
-                              value={row.productName}
-                              onChange={(e) =>
-                                handleUpdateItem(
-                                  row.id,
-                                  "productName",
-                                  e.target.value
-                                )
-                              }
-                              placeholder="e.g. Basketball Jersey, Tarpaulin"
-                              className={inputCls}
-                            />
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-6">
-                          <div className="sm:col-span-2">
-                            <label className={fieldLabelCls}>
-                              Service / Type
-                            </label>
-                            <input
-                              type="text"
-                              value={row.serviceType}
-                              onChange={(e) =>
-                                handleUpdateItem(
-                                  row.id,
-                                  "serviceType",
-                                  e.target.value
-                                )
-                              }
-                              className={inputCls}
-                            />
-                          </div>
-
-                          <div>
-                            <label className={fieldLabelCls}>Qty</label>
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="0"
-                              value={row.qty}
-                              onChange={(e) =>
-                                handleUpdateItem(row.id, "qty", e.target.value)
-                              }
-                              className={inputCls}
-                            />
-                          </div>
-
-                          <div>
-                            <label className={fieldLabelCls}>Rate ₱</label>
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="0"
-                              value={row.rate}
-                              onChange={(e) =>
-                                handleUpdateItem(row.id, "rate", e.target.value)
-                              }
-                              className={inputCls}
-                            />
-                          </div>
-
-                          <div className="sm:col-span-2">
-                            <label className={fieldLabelCls}>Line Total</label>
-                            <div className={readonlyBoxCls}>
+                          <div className="hidden items-center gap-2 text-right sm:flex">
+                            <div className="text-slate-600">
+                              <div className="text-xs font-medium text-slate-900">
+                                Qty: {row.qty} pcs
+                              </div>
+                              <div className="text-xs font-medium text-slate-900">
+                                {formatPeso(Number(row.rate))}/pc
+                              </div>
+                            </div>
+                            <div className="text-sm font-bold text-indigo-700">
                               {formatPeso(lineTotal)}
                             </div>
                           </div>
-                        </div>
-
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                          <div>
-                            <label className={fieldLabelCls}>
-                              Details / Notes
-                            </label>
-                            <input
-                              type="text"
-                              value={row.details}
-                              onChange={(e) =>
-                                handleUpdateItem(
-                                  row.id,
-                                  "details",
-                                  e.target.value
-                                )
-                              }
-                              placeholder="Fabric, dimensions, or notes"
-                              className={inputCls}
-                            />
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setExpandedItemId(expanded ? "" : row.id)}
+                              aria-label={`${expanded ? "Collapse" : "Expand"} item ${index + 1}`}
+                              aria-expanded={expanded}
+                              className="rounded-lg p-1.5 text-indigo-600 hover:bg-indigo-100 transition"
+                            >
+                              {expanded ? (
+                                <ChevronUp className="h-4 w-4" />
+                              ) : (
+                                <ChevronDown className="h-4 w-4" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyItem(row)}
+                              aria-label={`Copy item ${index + 1}`}
+                              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 transition"
+                            >
+                              <Copy className="h-4 w-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveItem(row.id)}
+                              disabled={items.length === 1}
+                              aria-label={`Remove item ${index + 1}`}
+                              className="rounded-lg p-1.5 text-rose-500 hover:bg-rose-50 hover:text-rose-700 transition disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
                           </div>
+                        </div>
+                        <div hidden={!expanded} className="space-y-3 mt-3">
+                          {/* Tab bar */}
+                          <div role="tablist" aria-label={`Item ${index + 1} sections`} className="flex flex-wrap gap-1 border-b border-slate-200 pb-2">
+                            {([
+                              {
+                                key: "specifications",
+                                label: "Specifications",
+                                icon: <Settings className="h-4 w-4" />,
+                              },
+                              {
+                                key: "artwork",
+                                label: "Artwork & Files",
+                                icon: <ImagePlus className="h-4 w-4" />,
+                                count: row.artworkImage ? 1 : 0,
+                              },
+                              { key: "pricing", label: "Pricing", icon: <Tag className="h-4 w-4" /> },
+                              { key: "notes", label: "Notes", icon: <FileText className="h-4 w-4" /> },
+                              {
+                                key: "production",
+                                label: "Production Card",
+                                icon: <ClipboardList className="h-4 w-4" />,
+                                isNew: true,
+                              },
+                            ] as const).map((tab) => {
+                              const active = activeTab === tab.key;
+                              const count = "count" in tab ? tab.count : 0;
+                              const isNew = "isNew" in tab && tab.isNew;
+                              return (
+                                <button
+                                  key={tab.key}
+                                  type="button"
+                                  role="tab"
+                                  aria-selected={active}
+                                  onClick={() =>
+                                    setItemTabs((prev) => ({ ...prev, [row.id]: tab.key }))
+                                  }
+                                  className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border-b-2 transition ${
+                                    active
+                                      ? "border-indigo-600 bg-indigo-50 text-indigo-700"
+                                      : "border-transparent text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                                  }`}
+                                >
+                                  {tab.icon}
+                                  <span>{tab.label}</span>
+                                  {count > 0 && (
+                                    <span className="rounded-full bg-slate-200 px-1.5 py-0.5 text-[10px] text-slate-600">
+                                      {count}
+                                    </span>
+                                  )}
+                                  {isNew && (
+                                    <span className="rounded-full bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-700">
+                                      NEW
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        <div hidden={activeTab !== "specifications"}>
+                        <div className="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+                              {/* Column 1: Product Details */}
+                              <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-3">
+                                <h5 className="mb-2 flex items-center gap-1.5 font-bold text-slate-900">
+                                  <Wrench className="h-4 w-4 text-indigo-600" />
+                                  Product Details
+                                </h5>
+                                <div className="space-y-2">
+                                  <div className="grid grid-cols-[minmax(90px,0.8fr)_minmax(0,1.2fr)] items-center gap-2">
+                                    <label className="flex items-center justify-between text-xs font-medium text-slate-700">
+                                      <span>Jersey Type</span>
+                                      <span className="text-[10px] font-bold text-rose-500">*</span>
+                                    </label>
+                                    <select
+                                      value={jd.jerseyType}
+                                      onChange={(e) =>
+                                        handleUpdateJerseyField(
+                                          row.id,
+                                          "jerseyType",
+                                          e.target.value
+                                        )
+                                      }
+                                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+                                    >
+                                      {JERSEY_TYPE_OPTIONS.map((type) => (
+                                        <option key={type} value={type}>
+                                          {type}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+
+                                  <div className="grid grid-cols-[minmax(90px,0.8fr)_minmax(0,1.2fr)] items-center gap-2">
+                                    <label className="flex items-center justify-between text-xs font-medium text-slate-700">
+                                      <span>Fabric</span>
+                                      <span className="text-[10px] font-bold text-rose-500">*</span>
+                                    </label>
+                                    <input
+                                      type="text"
+                                      maxLength={120}
+                                      value={jd.fabric}
+                                      onChange={(e) =>
+                                        handleUpdateJerseyField(
+                                          row.id,
+                                          "fabric",
+                                          e.target.value
+                                        )
+                                      }
+                                      placeholder="e.g. Drift"
+                                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+                                    />
+                                  </div>
+                                  <div className="grid grid-cols-[minmax(90px,0.8fr)_minmax(0,1.2fr)] items-center gap-2">
+                                    <label className="flex items-center justify-between text-xs font-medium text-slate-700">
+                                      <span>Set Type</span>
+                                      <span className="text-[10px] font-bold text-rose-500">*</span>
+                                    </label>
+                                    <input
+                                      type="text"
+                                      maxLength={120}
+                                      value={jd.setType}
+                                      onChange={(e) =>
+                                        handleUpdateJerseyField(
+                                          row.id,
+                                          "setType",
+                                          e.target.value
+                                        )
+                                      }
+                                      placeholder="e.g. Upper + Lower"
+                                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+                                    />
+                                  </div>
+                                  <div className="grid grid-cols-[minmax(90px,0.8fr)_minmax(0,1.2fr)] items-center gap-2">
+                                    <label className="flex items-center justify-between text-xs font-medium text-slate-700">
+                                      <span>Gender</span>
+                                      <span className="text-[10px] font-bold text-rose-500">*</span>
+                                    </label>
+                                    <input
+                                      type="text"
+                                      maxLength={120}
+                                      value={jd.gender}
+                                      onChange={(e) =>
+                                        handleUpdateJerseyField(
+                                          row.id,
+                                          "gender",
+                                          e.target.value
+                                        )
+                                      }
+                                      placeholder="e.g. Unisex"
+                                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+                                    />
+                                  </div>
+                                  <div className="grid grid-cols-[minmax(90px,0.8fr)_minmax(0,1.2fr)] items-center gap-2">
+                                    <label className="flex items-center justify-between text-xs font-medium text-slate-700">
+                                      <span>Design Type</span>
+                                    </label>
+                                    <input
+                                      type="text"
+                                      maxLength={120}
+                                      value={jd.designType}
+                                      onChange={(e) =>
+                                        handleUpdateJerseyField(
+                                          row.id,
+                                          "designType",
+                                          e.target.value
+                                        )
+                                      }
+                                      placeholder="e.g. Sublimation"
+                                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+                                    />
+                                  </div>
+                                  <div className="grid grid-cols-[minmax(90px,0.8fr)_minmax(0,1.2fr)] items-center gap-2">
+                                    <label className="flex items-center justify-between text-xs font-medium text-slate-700">
+                                      <span>Product Name</span>
+                                      <span className="text-[10px] font-bold text-rose-500">*</span>
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={row.productName}
+                                      onChange={(e) =>
+                                        handleUpdateItem(row.id, "productName", e.target.value)
+                                      }
+                                      placeholder="e.g. Basketball Jersey"
+                                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+                                    />
+                                  </div>
+
+                                  <label className="grid grid-cols-[minmax(90px,0.8fr)_minmax(0,1.2fr)] items-center gap-2">
+                                    <span className={fieldLabelCls}>Quantity</span>
+                                    <input type="number" min="0" step="0.01" value={row.qty}
+                                      onChange={(e) => handleUpdateItem(row.id, "qty", e.target.value)} className={inputCls} />
+                                  </label>
+                                  <label className="block">
+                                    <span className={fieldLabelCls}>Special Instructions</span>
+                                    <textarea rows={2} value={row.details}
+                                      onChange={(e) => handleUpdateItem(row.id, "details", e.target.value)}
+                                      className="w-full rounded-lg border border-slate-200 px-2.5 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none" />
+                                  </label>
+                        </div>
+                        </div>
+                        <div className="min-w-0 space-y-3">
+                                  <details className="rounded-lg border border-slate-200 p-2">
+                                  <summary className="cursor-pointer font-semibold text-slate-700">Additional Product Details</summary>
+                                  <div className="mt-2 space-y-2">
+                                  <label className="block">
+                                    <span className={fieldLabelCls}>Catalog Product</span>
+                                    <select value={row.productId} onChange={(e) => handleSelectCatalogProduct(row.id, e.target.value)} className={inputCls}>
+                                      <option value="">— Custom / Manual —</option>
+                                      {catalogProducts.map((product) => <option key={product.id} value={product.id}>{product.name} ({formatPeso(product.baseRate)})</option>)}
+                                    </select>
+                                  </label>
+                                  <div className="grid grid-cols-2 gap-3">
+                                    <label><span className={fieldLabelCls}>Design / Batch</span><input value={row.designBatch} onChange={(e) => handleUpdateItem(row.id, "designBatch", e.target.value)} className={inputCls} /></label>
+                                    <label><span className={fieldLabelCls}>Service / Type</span><input value={row.serviceType} onChange={(e) => handleUpdateItem(row.id, "serviceType", e.target.value)} className={inputCls} /></label>
+                                  </div>
+
+                        <div className="grid grid-cols-3 gap-3">
+                          <label>
+                            <span className={fieldLabelCls}>Length</span>
+                            <input type="number" min="0.001" step="any" value={row.length}
+                              onChange={(e) => handleUpdateItem(row.id, "length", e.target.value)}
+                              className={inputCls} />
+                          </label>
+                          <label>
+                            <span className={fieldLabelCls}>Width</span>
+                            <input type="number" min="0.001" step="any" value={row.width}
+                              onChange={(e) => handleUpdateItem(row.id, "width", e.target.value)}
+                              className={inputCls} />
+                          </label>
+                          <label>
+                            <span className={fieldLabelCls}>Dimension Unit</span>
+                            <select value={row.dimensionUnit}
+                              onChange={(e) => handleUpdateItem(row.id, "dimensionUnit", e.target.value)}
+                              className={inputCls}>
+                              <option value="ft">Feet</option>
+                              <option value="inch">Inches</option>
+                              <option value="cm">Centimeters</option>
+                              <option value="m">Meters</option>
+                            </select>
+                          </label>
+                        </div>
+                        <div>
                           <div>
                             <label className={fieldLabelCls}>
                               Jersey Details
@@ -4548,230 +5589,108 @@ export default function OrdersProductionPage() {
                           </div>
                         </div>
 
+                                  </div>
+                                  </details>
                         {jd.enabled && (
                           <div className="rounded-xl border border-indigo-200/80 bg-white p-3.5">
                             <div className="text-[11px] font-bold tracking-wider text-indigo-900 uppercase">
                               JERSEY DETAILS — {row.designBatch || "Design A"}
                             </div>
 
-                            <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-3 sm:items-end">
-                              <div>
-                                <label className={fieldLabelCls}>
-                                  Jersey Type
-                                </label>
-                                <select
-                                  value={jd.jerseyType}
-                                  onChange={(e) =>
-                                    handleUpdateJerseyField(
-                                      row.id,
-                                      "jerseyType",
-                                      e.target.value
-                                    )
-                                  }
-                                  className={`${inputCls} bg-slate-50`}
-                                >
-                                  {JERSEY_TYPE_OPTIONS.map((jt) => (
-                                    <option key={jt} value={jt}>
-                                      {jt}
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
-
-                              <div>
-                                <label className={fieldLabelCls}>
-                                  Player List Link
-                                </label>
-                                <input
-                                  type="text"
-                                  value={jd.playerListLink}
-                                  onChange={(e) =>
-                                    handleUpdateJerseyField(
-                                      row.id,
-                                      "playerListLink",
-                                      e.target.value
-                                    )
-                                  }
-                                  placeholder="Optional Drive link"
-                                  className={`${inputCls} bg-slate-50`}
-                                />
-                              </div>
-
-                              <div>
-                                <label className={fieldLabelCls}>
-                                  Attach Player List (max 5MB)
-                                </label>
-                                <label className="flex h-9 w-full cursor-pointer items-center gap-2 overflow-hidden rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-[11px] transition hover:bg-slate-100">
-                                  <span className="shrink-0 rounded bg-indigo-50 px-2 py-1 font-semibold text-indigo-700">
-                                    Choose File
-                                  </span>
-                                  <span className="truncate text-slate-600">
-                                    {jd.playerListFileName || "No file chosen"}
-                                  </span>
-                                  <input
-                                    type="file"
-                                    accept=".csv,.xlsx,.xls,.pdf,.doc,.docx,.png,.jpg,.jpeg"
-                                    onChange={(e) =>
-                                      handlePlayerListFileChange(
-                                        row.id,
-                                        e.target.files?.[0]
-                                      )
-                                    }
-                                    className="hidden"
-                                  />
-                                </label>
-                              </div>
-                            </div>
-
-                            {/* SIZE BREAKDOWN */}
-                            <div className="mt-3">
-                              <div className="mb-1.5 flex items-center justify-between">
-                                <span className="text-[10px] font-bold tracking-wider text-slate-500 uppercase">
-                                  SIZE BREAKDOWN (XS, S, M, L, XL, 2XL)
-                                </span>
-                                {formatJerseySizesSummary(jd.sizes) && (
-                                  <span className="text-[11px] font-semibold text-indigo-700">
-                                    Saved: {formatJerseySizesSummary(jd.sizes)}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
-                                {SIZE_KEYS.map((sz) => (
-                                  <div
-                                    key={sz}
-                                    className="rounded-lg border border-slate-200 bg-slate-50 p-2 text-center"
-                                  >
-                                    <label className="mb-1 block text-[11px] font-bold text-slate-700">
-                                      {sz}
-                                    </label>
-                                    <input
-                                      type="number"
-                                      min="0"
-                                      value={jd.sizes[sz]}
-                                      onChange={(e) =>
-                                        handleUpdateJerseySize(
-                                          row.id,
-                                          sz,
-                                          e.target.value
-                                        )
-                                      }
-                                      className="h-8 w-full rounded border border-slate-200 bg-white px-1.5 text-center text-xs font-semibold text-slate-900 focus:border-blue-500 focus:outline-none"
-                                    />
-                                  </div>
-                                ))}
-                              </div>
-                            </div>
-
-                            {/* CUSTOMIZATION */}
-                            <div className="mt-3">
-                              <div className="mb-1.5 text-[10px] font-bold tracking-wider text-slate-500 uppercase">
-                                CUSTOMIZATION
-                              </div>
-
-                              {jd.customJersey && (
-                                <div className="mb-3 space-y-2 rounded-lg border border-indigo-200 bg-indigo-50/50 p-3">
-                                  <div className="text-[11px] font-medium text-slate-600">
-                                    Add one row for each customized jersey.
-                                  </div>
-                                  {jd.customJerseyEntries.map(
-                                    (entry, index) => (
-                                      <div
-                                        key={entry.id}
-                                        className="rounded-lg border border-slate-200 bg-white p-2.5"
-                                      >
-                                        <div className="mb-2 flex items-center justify-between">
-                                          <span className="text-[11px] font-semibold text-slate-600">
-                                            Jersey entry {index + 1}
-                                          </span>
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              handleRemoveCustomJerseyEntry(
-                                                row.id,
-                                                entry.id
-                                              )
-                                            }
-                                            aria-label={`Remove jersey entry ${index + 1}`}
-                                            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-rose-600 hover:bg-rose-50"
-                                          >
-                                            <X className="h-4 w-4" />
-                                          </button>
-                                        </div>
-                                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                                          <div>
-                                            <label className={fieldLabelCls}>
-                                              Jersey Name
-                                            </label>
-                                            <input
-                                              type="text"
-                                              value={entry.jerseyName}
-                                              onChange={(e) =>
-                                                handleUpdateCustomJerseyEntry(
-                                                  row.id,
-                                                  entry.id,
-                                                  "jerseyName",
-                                                  e.target.value
-                                                )
-                                              }
-                                              placeholder="Name on jersey"
-                                              className={inputCls}
-                                            />
-                                          </div>
-                                          <div>
-                                            <label className={fieldLabelCls}>
-                                              Jersey Number
-                                            </label>
-                                            <input
-                                              type="text"
-                                              value={entry.jerseyNumber}
-                                              onChange={(e) =>
-                                                handleUpdateCustomJerseyEntry(
-                                                  row.id,
-                                                  entry.id,
-                                                  "jerseyNumber",
-                                                  e.target.value
-                                                )
-                                              }
-                                              placeholder="e.g. 10"
-                                              className={inputCls}
-                                            />
-                                          </div>
-                                          <div>
-                                            <label className={fieldLabelCls}>
-                                              Size
-                                            </label>
-                                            <input
-                                              type="text"
-                                              value={entry.size}
-                                              onChange={(e) =>
-                                                handleUpdateCustomJerseyEntry(
-                                                  row.id,
-                                                  entry.id,
-                                                  "size",
-                                                  e.target.value
-                                                )
-                                              }
-                                              placeholder="e.g. M, XL, 2XL"
-                                              className={inputCls}
-                                            />
-                                          </div>
-                                        </div>
-                                      </div>
-                                    )
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleAddCustomJerseyEntry(row.id)
-                                    }
-                                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-indigo-300 bg-white px-3 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
-                                  >
-                                    <Plus className="h-3.5 w-3.5" />
-                                    Add
+                            <div className="mt-3 grid gap-3 sm:grid-cols-[minmax(120px,0.65fr)_minmax(0,1.35fr)]">
+                              <section className="rounded-lg border border-slate-200 p-2">
+                                <h5 className="mb-2 font-bold text-slate-900">A. Size Breakdown</h5>
+                                <table className="w-full text-xs">
+                                  <thead className="bg-slate-100 text-slate-600"><tr><th className="p-1 text-left">Size</th><th className="p-1 text-right">Quantity</th></tr></thead>
+                                  <tbody>
+                                    {SIZE_KEYS.map((size) => (
+                                      <tr key={size} className="border-b border-slate-100">
+                                        <th className="p-1 text-left font-semibold">{size}</th>
+                                        <td className="p-1"><input type="number" min="0" step="1" value={jd.sizes[size]}
+                                          aria-label={`${size} quantity`}
+                                          onChange={(e) => handleUpdateJerseySize(row.id, size, e.target.value)}
+                                          className="h-7 w-full min-w-0 rounded border border-slate-200 px-1 text-right" /></td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                  <tfoot className="bg-blue-50 font-bold text-blue-900"><tr><td className="p-1">Total</td><td className="p-1 text-right">{sizeTotal}</td></tr></tfoot>
+                                </table>
+                              </section>
+                              <section className="min-w-0 rounded-lg border border-slate-200 p-2">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <h5 className="mr-auto font-bold text-slate-900">B. Individual Player List</h5>
+                                  <button type="button" onClick={() => {
+                                    if (!jd.customJersey) handleToggleCustomJersey(row.id, true);
+                                    else handleAddCustomJerseyEntry(row.id);
+                                    setPlayerPages((prev) => ({ ...prev, [row.id]: jd.customJersey ? Math.floor(jd.customJerseyEntries.length / 5) : 0 }));
+                                  }} disabled={submitting || (jd.customJersey && jd.customJerseyEntries.length >= PLAYER_LAYOUT_ROW_COUNT)}
+                                    className="rounded-lg border border-blue-200 px-2 py-1 font-semibold text-blue-700 hover:bg-blue-50 disabled:opacity-50">
+                                    + Add Player
                                   </button>
+                                  <label className="cursor-pointer rounded-lg border border-blue-200 px-2 py-1 font-semibold text-blue-700 hover:bg-blue-50">
+                                    Import CSV
+                                    <input type="file" accept=".csv,text/csv" className="sr-only" disabled={submitting}
+                                      onChange={(e) => {
+                                        const file = e.currentTarget.files?.[0];
+                                        e.currentTarget.value = "";
+                                        void handleImportPlayerList(row.id, file);
+                                      }} />
+                                  </label>
                                 </div>
-                              )}
-
+                                <p className="mt-2 text-[10px] text-slate-500">CSV columns: Player Name, Jersey Number, Size. Maximum {PLAYER_LAYOUT_ROW_COUNT} players per item.</p>
+                                {csvFeedback?.itemId === row.id && (
+                                  <p role="status" className={`mt-2 rounded-lg p-2 ${csvFeedback.type === "error" ? "bg-rose-50 text-rose-700" : "bg-emerald-50 text-emerald-700"}`}>
+                                    {csvFeedback.message}
+                                  </p>
+                                )}
+                                {jd.customJersey && jd.customJerseyEntries.length > 0 ? (
+                                  <div className="mt-2 overflow-x-auto">
+                                    <table className="w-full min-w-[380px] text-left text-xs">
+                                      <thead className="bg-slate-100 text-slate-600"><tr><th className="p-1">#</th><th className="p-1">Player Name</th><th className="p-1">No.</th><th className="p-1">Size</th><th className="p-1">Action</th></tr></thead>
+                                      <tbody>
+                                        {jd.customJerseyEntries.slice(playerPage * 5, playerPage * 5 + 5).map((entry, indexOnPage) => {
+                                          const playerIndex = playerPage * 5 + indexOnPage;
+                                          return (
+                                          <tr key={entry.id} className="border-b border-slate-100">
+                                            <td className="p-1">{playerIndex + 1}</td>
+                                            <td className="p-1"><input aria-label={`Player ${playerIndex + 1} name`} maxLength={120} value={entry.jerseyName}
+                                              onChange={(e) => handleUpdateCustomJerseyEntry(row.id, entry.id, "jerseyName", e.target.value)} className={inputCls} /></td>
+                                            <td className="w-16 p-1"><input aria-label={`Player ${playerIndex + 1} number`} maxLength={20} value={entry.jerseyNumber}
+                                              onChange={(e) => handleUpdateCustomJerseyEntry(row.id, entry.id, "jerseyNumber", e.target.value)} className={inputCls} /></td>
+                                            <td className="w-16 p-1"><input aria-label={`Player ${playerIndex + 1} size`} maxLength={30} value={entry.size}
+                                              onChange={(e) => handleUpdateCustomJerseyEntry(row.id, entry.id, "size", e.target.value)} className={inputCls} /></td>
+                                            <td className="p-1"><button type="button" onClick={() => handleRemoveCustomJerseyEntry(row.id, entry.id)}
+                                              aria-label={`Remove player ${playerIndex + 1}`} className="rounded p-1 text-rose-600 hover:bg-rose-50"><Trash2 className="h-4 w-4" /></button></td>
+                                          </tr>
+                                        );})}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                ) : <p className="mt-3 text-slate-500">Add players or import a CSV.</p>}
+                                {jd.customJersey && jd.customJerseyEntries.length > 5 && (
+                                  <nav aria-label={`Player pages for item ${index + 1}`} className="mt-2 flex flex-wrap items-center gap-1">
+                                    <span className="mr-auto text-slate-500">Showing {playerPage * 5 + 1}–{Math.min((playerPage + 1) * 5, jd.customJerseyEntries.length)} of {jd.customJerseyEntries.length}</span>
+                                    {Array.from({ length: playerPageCount }, (_, page) => (
+                                      <button key={page} type="button" aria-label={`Page ${page + 1}`} aria-current={page === playerPage ? "page" : undefined} onClick={() => setPlayerPages((prev) => ({ ...prev, [row.id]: page }))}
+                                        className={`h-7 min-w-7 rounded px-2 font-semibold ${page === playerPage ? "bg-blue-600 text-white" : "text-slate-600 hover:bg-slate-100"}`}>{page + 1}</button>
+                                    ))}
+                                  </nav>
+                                )}
+                                {jd.customJersey && (
+                                  <p className={`mt-2 rounded-lg p-2 font-semibold ${playersMatch ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-800"}`}>
+                                    {playersMatch ? "Player list, sizes, and quantity match." : "Check player details, size breakdown, and order quantity."} ({players.length} players · {sizeTotal} sizes · {row.qty || 0} ordered)
+                                  </p>
+                                )}
+                              </section>
+                            </div>
+                            <div className="mt-3">
+                              <label className={fieldLabelCls}>Player List Link</label>
+                              <input type="text" value={jd.playerListLink}
+                                onChange={(e) => handleUpdateJerseyField(row.id, "playerListLink", e.target.value)}
+                                placeholder="Optional Drive link" className={inputCls} />
+                            </div>
+                            <div className="mt-3">
+                              <div className="mb-1.5 text-[10px] font-bold tracking-wider text-slate-500 uppercase">CUSTOMIZATION</div>
                               <div className="grid grid-cols-3 gap-2 sm:max-w-md">
                                 <button
                                   type="button"
@@ -4830,6 +5749,53 @@ export default function OrdersProductionPage() {
                             </div>
                           </div>
                         )}
+                        </div>
+                        </div>
+                        </div>
+                        {activeTab === "artwork" && (
+                          <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-3">
+                            <p className="font-semibold text-slate-800">Item artwork</p>
+                            <p className="text-slate-500">One PNG, JPG, or WEBP image. Images are saved with the order.</p>
+                            {row.artworkImage && (
+                              <div className="flex items-center gap-3">
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img src={row.artworkImage} alt={`Artwork for item ${index + 1}`} className="h-20 w-20 rounded-lg border border-slate-200 object-contain" />
+                                <button type="button" onClick={() => handleUpdateItem(row.id, "artworkImage", "")}
+                                  className="rounded-lg border border-rose-200 px-2 py-1 font-semibold text-rose-700 hover:bg-rose-50">Remove Artwork</button>
+                              </div>
+                            )}
+                            <label className="inline-flex cursor-pointer rounded-lg border border-blue-200 px-3 py-2 font-semibold text-blue-700 hover:bg-blue-50">
+                              {row.artworkImage ? "Replace Image" : "Choose Image"}
+                              <input type="file" accept="image/png,image/jpeg,image/webp" className="sr-only" disabled={submitting}
+                                onChange={(e) => {
+                                  const file = e.currentTarget.files?.[0];
+                                  e.currentTarget.value = "";
+                                  void handleItemArtwork(row.id, file);
+                                }} />
+                            </label>
+                          </div>
+                        )}
+                        {activeTab === "pricing" && (
+                          <div className="grid gap-3 rounded-xl border border-slate-200 bg-white p-3 sm:grid-cols-3">
+                            <label><span className={fieldLabelCls}>Quantity</span><input type="number" min="0" step="0.01" value={row.qty}
+                              onChange={(e) => handleUpdateItem(row.id, "qty", e.target.value)} className={inputCls} /></label>
+                            <label><span className={fieldLabelCls}>Rate ₱</span><input type="number" min="0" step="0.01" value={row.rate}
+                              onChange={(e) => handleUpdateItem(row.id, "rate", e.target.value)} className={inputCls} /></label>
+                            <div><span className={fieldLabelCls}>Line Total</span><div className={readonlyBoxCls}>{formatPeso(lineTotal)}</div></div>
+                          </div>
+                        )}
+                        {activeTab === "notes" && (
+                          <label className="block rounded-xl border border-slate-200 bg-white p-3">
+                            <span className={fieldLabelCls}>Item Notes / Special Instructions</span>
+                            <textarea rows={3} value={row.details} onChange={(e) => handleUpdateItem(row.id, "details", e.target.value)}
+                              className="w-full rounded-lg border border-slate-200 px-2.5 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none" />
+                          </label>
+                        )}
+                        {activeTab === "production" && (
+                          <div className="rounded-xl border border-slate-200 bg-white p-3 text-slate-600">
+                            Save the order, then open its job card from Order Monitoring to manage production and the player masterlist.
+                          </div>
+                        )}
 
                         {items.length > 1 && (
                           <div className="flex justify-end border-t border-slate-200/80 pt-2">
@@ -4843,25 +5809,16 @@ export default function OrdersProductionPage() {
                             </button>
                           </div>
                         )}
+                        </div>
                       </div>
                     );
                   })}
                 </div>
 
-                <div className="pt-1">
-                  <button
-                    type="button"
-                    onClick={handleAddItem}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-800 shadow-2xs transition hover:bg-slate-50"
-                  >
-                    <Plus className="h-3.5 w-3.5 text-blue-600" />
-                    <span>+ Add Item / Design</span>
-                  </button>
-                </div>
               </section>
 
               {/* Section D — Artwork & Notes */}
-              <section className="space-y-3.5 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+              <section className="order-4 space-y-3.5 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
                 <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
                   <div className="flex items-center gap-2">
                     <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-amber-50 text-amber-700">
@@ -4980,135 +5937,8 @@ export default function OrdersProductionPage() {
                 </div>
               </section>
 
-              {/* Section E — Payment */}
-              <section className="space-y-3.5 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
-                <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
-                  <div className="flex items-center gap-2">
-                    <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700">
-                      <Wallet className="h-3.5 w-3.5" />
-                    </span>
-                    <h4 className="text-xs font-bold tracking-wider text-slate-800 uppercase">
-                      Section E — Payment
-                    </h4>
-                  </div>
-                  <span className="text-[11px] font-medium text-slate-500">
-                    Payment and production are separate
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
-                  <div>
-                    <label className={fieldLabelCls}>Subtotal</label>
-                    <div className={readonlyBoxCls}>
-                      {computedTotals.subtotal.toFixed(2)}
-                    </div>
-                  </div>
-                  <div>
-                    <label className={fieldLabelCls}>Extras ₱</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      value={extrasAmount}
-                      onChange={(e) => setExtrasAmount(e.target.value)}
-                      className={inputCls}
-                    />
-                  </div>
-                  <div>
-                    <label className={fieldLabelCls}>Rush Fee</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      value={rushFee}
-                      onChange={(e) => setRushFee(e.target.value)}
-                      className={inputCls}
-                    />
-                  </div>
-                  <div>
-                    <label className={fieldLabelCls}>Discount ₱</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      value={discountAmount}
-                      onChange={(e) => setDiscountAmount(e.target.value)}
-                      className={inputCls}
-                    />
-                  </div>
-                  <div>
-                    <label className={fieldLabelCls}>Delivery Fee ₱</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      value={deliveryFee}
-                      onChange={(e) => setDeliveryFee(e.target.value)}
-                      className={inputCls}
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-6">
-                  <div>
-                    <label className={fieldLabelCls}>Grand Total</label>
-                    <div className="flex h-9 w-full items-center rounded-lg border border-blue-200 bg-blue-50/70 px-2.5 text-xs font-bold text-blue-900">
-                      {computedTotals.grandTotal.toFixed(2)}
-                    </div>
-                  </div>
-                  <div>
-                    <label className={fieldLabelCls}>Already Paid</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      value={alreadyPaid}
-                      onChange={(e) => setAlreadyPaid(e.target.value)}
-                      className={inputCls}
-                    />
-                  </div>
-                  <div>
-                    <label className={fieldLabelCls}>Amount Paid Now ₱</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      value={amountPaidNow}
-                      onChange={(e) => setAmountPaidNow(e.target.value)}
-                      className={inputCls}
-                    />
-                  </div>
-                  <div>
-                    <label className={fieldLabelCls}>Payment Method</label>
-                    <select
-                      value={paymentMethod}
-                      onChange={(e) => setPaymentMethod(e.target.value)}
-                      className={inputCls}
-                    >
-                      <option value="Cash">Cash</option>
-                      <option value="GCash">GCash</option>
-                      <option value="Bank Transfer">Bank Transfer</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className={fieldLabelCls}>Balance</label>
-                    <div className={readonlyBoxCls}>
-                      {computedTotals.balance.toFixed(2)}
-                    </div>
-                  </div>
-                  <div>
-                    <label className={fieldLabelCls}>
-                      Payment Status (Auto)
-                    </label>
-                    <div className="flex h-9 w-full items-center rounded-lg border border-slate-200 bg-slate-100 px-2.5 text-xs font-bold text-slate-800">
-                      {computedTotals.paymentStatus}
-                    </div>
-                  </div>
-                </div>
-              </section>
-
               {/* Section F — System */}
-              <section className="space-y-3.5 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+              <section className="order-6 space-y-3.5 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
                 <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
                   <div className="flex items-center gap-2">
                     <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-slate-100 text-slate-700">
@@ -5149,6 +5979,7 @@ export default function OrdersProductionPage() {
                       id="f_createdBy"
                       value={createdBy}
                       onChange={(e) => setCreatedBy(e.target.value)}
+                      disabled={Boolean(editingOrderId)}
                       className={inputCls}
                     >
                       {ORDER_TAKEN_BY_OPTIONS.map((staff) => (
@@ -5166,9 +5997,12 @@ export default function OrdersProductionPage() {
                       id="f_prodStatus"
                       value={productionStatus}
                       onChange={(e) => setProductionStatus(e.target.value)}
+                      disabled={Boolean(editingOrderId)}
                       className={inputCls}
                     >
-                      {PRODUCTION_STATUS_OPTIONS.map((status) => (
+                      {PRODUCTION_STATUS_OPTIONS.filter((status) =>
+                        editingOrderId || !["In Production", "QC", "Ready", "Released"].includes(status)
+                      ).map((status) => (
                         <option key={status} value={status}>
                           {status}
                         </option>
@@ -5208,7 +6042,67 @@ export default function OrdersProductionPage() {
               </section>
             </form>
 
-            <div className="flex items-center justify-between border-t border-slate-200 bg-white px-6 py-4">
+            <aside aria-label="Order summary and payment" className="min-w-0 space-y-3 px-3 pb-3 text-xs lg:sticky lg:top-3 lg:col-span-4 lg:max-h-[calc(100dvh-8rem)] lg:overflow-y-auto lg:p-0">
+              <div className="overflow-hidden rounded-xl border border-slate-200/80 bg-white shadow-sm">
+                  <h4 className="flex items-center gap-2 bg-blue-600 px-4 py-3 text-sm font-bold text-white"><ClipboardList className="h-4 w-4" /> Order Summary</h4>
+                  <dl className="space-y-2.5 p-4 text-slate-700">
+                    <div className="flex justify-between gap-3"><dt>Total Items</dt><dd className="font-semibold">{items.length}</dd></div>
+                    <div className="flex justify-between gap-3"><dt>Total Quantity</dt><dd className="font-semibold">{items.reduce((sum, item) => sum + Math.max(0, Number(item.qty) || 0), 0)}</dd></div>
+                    <div className="flex justify-between gap-3 border-t border-blue-100 pt-2.5"><dt>Items Subtotal</dt><dd>{formatPeso(computedTotals.subtotal)}</dd></div>
+                    <div className="flex justify-between gap-3"><dt>Extras</dt><dd>{formatPeso(Math.max(0, Number(extrasAmount) || 0))}</dd></div>
+                    <div className="flex justify-between gap-3"><dt>Rush Fee</dt><dd>{formatPeso(Math.max(0, Number(rushFee) || 0))}</dd></div>
+                    <div className="flex justify-between gap-3"><dt>Delivery Fee</dt><dd>{formatPeso(Math.max(0, Number(deliveryFee) || 0))}</dd></div>
+                    <div className="flex justify-between gap-3"><dt>Discount</dt><dd>-{formatPeso(Math.max(0, Number(discountAmount) || 0))}</dd></div>
+                    <div className="flex justify-between gap-3 rounded-lg bg-indigo-50 p-3 text-sm font-bold text-blue-700"><dt>Grand Total</dt><dd>{formatPeso(computedTotals.grandTotal)}</dd></div>
+                  </dl>
+              </div>
+              <section className="rounded-xl border border-slate-200/80 bg-white p-4 shadow-sm">
+                <h4 className="flex items-center gap-2 font-bold text-slate-900"><Wallet className="h-4 w-4 text-blue-700" /> Payment Information</h4>
+                <div className="mt-3 grid grid-cols-2 gap-3">
+                  <label><span className={fieldLabelCls}>Extras ₱</span><input form="create-order-form" type="number" step="0.01" min="0" value={extrasAmount} onChange={(e) => setExtrasAmount(e.target.value)} className={inputCls} /></label>
+                  <label><span className={fieldLabelCls}>Rush Fee ₱</span><input form="create-order-form" type="number" step="0.01" min="0" value={rushFee} onChange={(e) => setRushFee(e.target.value)} className={inputCls} /></label>
+                  <label><span className={fieldLabelCls}>Discount ₱</span><input form="create-order-form" type="number" step="0.01" min="0" value={discountAmount} onChange={(e) => setDiscountAmount(e.target.value)} className={inputCls} /></label>
+                  <label><span className={fieldLabelCls}>Delivery Fee ₱</span><input form="create-order-form" type="number" step="0.01" min="0" value={deliveryFee} onChange={(e) => setDeliveryFee(e.target.value)} className={inputCls} /></label>
+                  {!editingOrderId && (
+                    <>
+                      <label><span className={fieldLabelCls}>Already Paid</span><input form="create-order-form" type="number" step="0.01" min="0" value={alreadyPaid} onChange={(e) => setAlreadyPaid(e.target.value)} className={inputCls} /></label>
+                      <label><span className={fieldLabelCls}>Amount Paid Now ₱</span><input form="create-order-form" type="number" step="0.01" min="0" value={amountPaidNow} onChange={(e) => setAmountPaidNow(e.target.value)} className={inputCls} /></label>
+                      <label className="col-span-2"><span className={fieldLabelCls}>Payment Method</span><select form="create-order-form" value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)} className={inputCls}>
+                        <option value="Cash">Cash</option>
+                        <option value="GCash">GCash</option>
+                        <option value="Bank Transfer">Bank Transfer</option>
+                      </select></label>
+                    </>
+                  )}
+                  <div className="col-span-2 space-y-2 text-slate-700">
+                    <div className="flex justify-between gap-3"><span>Total Paid</span><span>{formatPeso(editingOrderId ? selectedOrder?.totalPaid ?? Number(alreadyPaid) : Math.max(0, Number(alreadyPaid) || 0) + Math.max(0, Number(amountPaidNow) || 0))}</span></div>
+                    <div className="flex justify-between gap-3 font-semibold"><span>Balance</span><span>{formatPeso(computedTotals.balance)}</span></div>
+                    <div className="flex justify-between gap-3"><span>Payment Status</span><span>{computedTotals.paymentStatus}</span></div>
+                  </div>
+                </div>
+              </section>
+              <div className="space-y-3">
+                <div className="rounded-xl border border-slate-200/80 bg-white p-4 shadow-sm">
+                  <h4 className="font-bold text-slate-900">Order Status</h4>
+                  <select aria-label="Production status" value={productionStatus} onChange={(e) => setProductionStatus(e.target.value)} disabled={Boolean(editingOrderId)} className={`${inputCls} mt-2`}>
+                    {PRODUCTION_STATUS_OPTIONS.filter((status) => editingOrderId || !["In Production", "QC", "Ready", "Released"].includes(status)).map((status) => <option key={status} value={status}>{status}</option>)}
+                  </select>
+                </div>
+                <div className="space-y-2 rounded-xl border border-slate-200/80 bg-white p-4 shadow-sm">
+                  <h4 className="font-bold text-slate-900">Quick Actions</h4>
+                  <button type="submit" form="create-order-form" disabled={submitting} className="w-full rounded-lg bg-blue-600 px-3 py-2.5 font-bold text-white hover:bg-blue-700 disabled:opacity-60">
+                    {submitting ? "Saving..." : editingOrderId ? "Save Changes" : "Save Order"}
+                  </button>
+                  <button type="button" onClick={printOrderSummary} className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-200 px-3 py-2.5 font-semibold text-slate-700 hover:bg-slate-50"><Printer className="h-4 w-4" /> Print Order Summary</button>
+                  <button type="button" onClick={closeOrderModal} disabled={submitting} className="w-full rounded-lg border border-slate-200 px-3 py-2.5 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60">Cancel</button>
+                  {submitFeedback?.type === "error" && <p role="alert" className="text-rose-700">{submitFeedback.message}</p>}
+                </div>
+                <p className="text-[11px] leading-relaxed text-slate-500">Closing this form keeps your entries on this page until you save or leave the page.</p>
+              </div>
+            </aside>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 border-t border-slate-200 bg-white px-4 py-3 lg:hidden">
               <div className="text-xs text-slate-500">
                 Grand Total:{" "}
                 <span className="font-bold text-slate-900">
@@ -5222,8 +6116,9 @@ export default function OrdersProductionPage() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setActiveKind(null)}
-                  className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  onClick={closeOrderModal}
+                  disabled={submitting}
+                  className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                 >
                   Cancel
                 </button>
@@ -5233,7 +6128,13 @@ export default function OrdersProductionPage() {
                   disabled={submitting}
                   className="rounded-xl bg-blue-600 px-5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-blue-700 disabled:opacity-60"
                 >
-                  {submitting ? "Saving Order..." : "Save Order"}
+                  {submitting
+                    ? editingOrderId
+                      ? "Saving Changes..."
+                      : "Saving Order..."
+                    : editingOrderId
+                      ? "Save Changes"
+                      : "Save Order"}
                 </button>
               </div>
             </div>

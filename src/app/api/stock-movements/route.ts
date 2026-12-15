@@ -35,6 +35,12 @@ function normalizeMovementType(
   reason: string
 ): MovementType {
   const r = reason.toLowerCase();
+  if (r === "restock" || r.startsWith("restock:")) {
+    return "Restock";
+  }
+  if (r === "stock adjustment" || r.startsWith("stock adjustment:")) {
+    return "Adjustment";
+  }
   if (r.includes("cancel") || r.includes("revers")) {
     return "Reversal";
   }
