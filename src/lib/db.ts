@@ -25,4 +25,6 @@ export const db =
 
 if (process.env.NODE_ENV !== "production") {
   globalForDb.mysqlPool = db;
+  
 }
+// test
