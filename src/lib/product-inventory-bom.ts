@@ -30,7 +30,7 @@ export async function saveInventoryBom(
       throw new InvalidInventoryBomError("Invalid recipe size.");
     }
     const [materials] = await conn.query<RowDataPacket[]>(
-      `SELECT id, material_name, unit_of_measurement FROM materials WHERE id = ? FOR SHARE`,
+      `SELECT id, material_name, unit_of_measurement FROM materials WHERE id = ? FOR UPDATE`,
       [materialId]
     );
     if (!materials.length) {

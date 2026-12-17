@@ -44,7 +44,7 @@ export async function consumeProductionStock(
   }
 
   const [products] = await conn.query<RowDataPacket[]>(
-    `SELECT bom_basis FROM catalog_products WHERE id = ? FOR SHARE`,
+    `SELECT bom_basis FROM catalog_products WHERE id = ? FOR UPDATE`,
     [item.product_id]
   );
   if (!products.length) {

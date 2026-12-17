@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Menu, X, Printer, Search, Bell, Sparkles } from "lucide-react";
+import { Menu, X, Printer, Search, Bell, Sparkles, LogOut } from "lucide-react";
 import { WOOP_NAV_GROUPS } from "@/config/navigation";
 
 interface WoopShellProps {
@@ -188,6 +188,18 @@ export default function WoopShell({ children }: WoopShellProps) {
                 <p className="mt-0.5 text-[10px] text-slate-500">WOOP Shop</p>
               </div>
             </div>
+
+            <form action="/api/auth/logout" method="post">
+              <button
+                type="submit"
+                aria-label="Log out"
+                title="Log out"
+                className="flex items-center gap-1.5 rounded-xl border border-slate-200 px-2 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 sm:px-3"
+              >
+                <LogOut className="h-4 w-4" />
+                <span className="hidden sm:inline">Log out</span>
+              </button>
+            </form>
           </div>
         </header>
 
